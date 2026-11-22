@@ -5,6 +5,7 @@ import {OfflineIndicator} from './components/OfflineIndicator';
 import {PortfolioView} from './components/PortfolioView';
 import {SecurityLockModal} from './components/SecurityLockModal';
 import {SecurityView} from './components/SecurityView';
+import {StrategyLabView} from './components/StrategyLabView';
 import {TopBar} from './components/TopBar';
 import {AlertsTab} from './features/alerts/AlertsTab';
 import {AccountStrip} from './features/layout/AccountStrip';
@@ -199,15 +200,20 @@ export default function App() {
   useServerBotPolling(isOnline, serverBot);
   const wakeLockActive = useWakeLock(xauBotConfig, server247Enabled);
 
-  const {syncConfigToBot, handleToggleServer247, handleSyncBroker, handleToggleBrokerRouting} =
-    useServerBotControls({
-      isOnline,
-      serverBot,
-      xauBotConfigRef: liveRefs.xauBotConfigRef,
-      setXauBotConfig,
-      appendBotLog,
-      emitNotification,
-    });
+  const {
+    syncConfigToBot,
+    deployStrategyToServer247,
+    handleToggleServer247,
+    handleSyncBroker,
+    handleToggleBrokerRouting,
+  } = useServerBotControls({
+    isOnline,
+    serverBot,
+    xauBotConfigRef: liveRefs.xauBotConfigRef,
+    setXauBotConfig,
+    appendBotLog,
+    emitNotification,
+  });
 
   const derived = useDerivedTradingData({
     instruments,
@@ -433,6 +439,34 @@ export default function App() {
               setSelectedSymbol('XAU/USD');
               setActiveTab('trade');
             }}
+          />
+        )}
+
+        {activeTab === 'studio' && (
+          <StrategyLabView
+            xauInstrument={xauInstrument}
+            xauCandles={
+              selectedSymbol === 'XAU/USD' && candles.length >= 22
+                ? candles
+                : candlesBySymbol['XAU/USD'] || xauMtfCandles['15m'] || []
+            }
+            timeframeLabel={selectedSymbol === 'XAU/USD' ? timeframe : '15m'}
+            config={activeBotConfig}
+            server247Enabled={server247Enabled}
+            isOnline={isOnline}
+            mtfCandles={xauMtfCandles}
+            macro={goldMacro}
+            institutional={institutionalGold}
+            calendar={calendarSnapshot}
+            onApplyStrategy={async (nextCfg) => {
+              await syncConfigToBot(nextCfg);
+              appendBotLog(
+                'LEARN',
+                `Strategy Lab updated CUSTOM_AI: ${nextCfg.customStrategy?.name || 'Custom AI Strategy'}`,
+              );
+            }}
+            onDeployAndStart247={async (nextCfg) => deployStrategyToServer247(nextCfg, true)}
+            onPauseBot={botActions.toggleBotFromStats}
           />
         )}
 

@@ -1,9 +1,11 @@
 import express from 'express';
 import type {Timeframe} from '../src/types/trading.ts';
 import {AuditLog, diffChanges, type AuditRequestInfo} from './auditLog.ts';
+import {AiStrategyError, generateAiStrategySpec} from './aiStrategyGenerator.ts';
 import type {LiveMarketEngine} from './marketEngine.ts';
 import {allowedHostsFromEnv, createRequestGuard} from './requestGuard.ts';
 import {
+  aiStrategyRequestSchema,
   botConfigUpdateSchema,
   brokerModeSchema,
   calendarQuerySchema,
@@ -120,6 +122,27 @@ export function createApiRouter(
       audit.record('BOT_CONFIG_UPDATE', `Bot config changed: ${Object.keys(changes).join(', ')}`, info, changes);
     }
     res.json(after);
+  });
+
+  router.post('/bot/ai-strategy', async (req, res) => {
+    const body = validated(req, res, parseInput(aiStrategyRequestSchema, req.body));
+    if (!body) return;
+    try {
+      const result = await generateAiStrategySpec(body);
+      audit.record(
+        'AI_STRATEGY_GENERATED',
+        `AI generated custom strategy "${result.strategy.name}"`,
+        requestInfo(req),
+      );
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AiStrategyError) {
+        res.status(err.statusCode).json({error: err.message, details: []});
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'AI strategy generation failed';
+      res.status(500).json({error: msg, details: []});
+    }
   });
 
   router.post('/bot/close-all', (req, res) => {
@@ -245,7 +268,11 @@ export function createApiRouter(
     const symbol = decodeURIComponent(req.params.symbol);
     const requested = req.query.timeframe as Timeframe;
     const tf = VALID_TIMEFRAMES.includes(requested) ? requested : '15m';
-    const candles = await engine.fetchLiveCandles(symbol, tf);
+    const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : NaN;
+    const candles =
+      Number.isFinite(rawLimit) && rawLimit > 250
+        ? await engine.fetchHistoricalCandles(symbol, tf, rawLimit)
+        : await engine.fetchLiveCandles(symbol, tf);
     if (!candles.length) {
       res.status(404).json({error: 'Instrument not found'});
       return;

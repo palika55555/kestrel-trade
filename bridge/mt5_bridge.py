@@ -349,7 +349,7 @@ class Mt5Gateway:
             count = int(raw_count)
         except ValueError as exc:
             raise BridgeError(400, "'count' must be an integer") from exc
-        count = max(10, min(500, count))
+        count = max(10, min(5000, count))
 
         info = self._symbol(symbol)
         rates = self.api.copy_rates_from_pos(symbol, mt5_tf, 0, count)

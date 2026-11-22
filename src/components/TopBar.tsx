@@ -5,6 +5,7 @@ import {
   Bot,
   Briefcase,
   CandlestickChart,
+  Cpu,
   Lock,
   ShieldCheck,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ interface TopBarProps {
 const NAV_ITEMS: {id: ActiveTab; label: string}[] = [
   {id: 'trade', label: 'Trade'},
   {id: 'bot', label: 'Bot Stats'},
+  {id: 'studio', label: 'Strategy Lab'},
   {id: 'portfolio', label: 'Portfolio'},
   {id: 'alerts', label: 'Alerts'},
   {id: 'reports', label: 'Reports'},
@@ -50,8 +52,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             Kestrel
           </button>
 
-          {/* Zone 2: 5 concise single-line nav links (desktop) */}
-          <nav className="hidden lg:flex items-center gap-7" aria-label="Primary navigation">
+          {/* Zone 2: concise single-line nav links (desktop) */}
+          <nav className="hidden lg:flex items-center gap-6" aria-label="Primary navigation">
             {NAV_ITEMS.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -102,7 +104,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-[#1E2636] bg-white/95 dark:bg-[#0B0E14]/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-6 h-15">
+        <div className="grid grid-cols-7 h-15">
           <MobileTab
             active={activeTab === 'trade'}
             onClick={() => onSelectTab('trade')}
@@ -114,6 +116,12 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => onSelectTab('bot')}
             icon={<Bot className="w-5 h-5" />}
             label="Bot"
+          />
+          <MobileTab
+            active={activeTab === 'studio'}
+            onClick={() => onSelectTab('studio')}
+            icon={<Cpu className="w-5 h-5" />}
+            label="AI Lab"
           />
           <MobileTab
             active={activeTab === 'portfolio'}

@@ -1,25 +1,5 @@
-import type {
-  BrokerProvider,
-  BrokerStatus,
-  Candle,
-  EconomicCalendarSnapshot,
-  EconomicEvent,
-  Instrument,
-  MarketPrint,
-  OrderBookLevel,
-  Position,
-  ServerBotState,
-  Timeframe,
-  TradeExecution,
-  XauBotConfig,
-  XauBotLogEntry,
-  XauBotTradeRecord,
-  CotPositioning,
-  GoldMarketRegime,
-  InstitutionalGoldContext,
-  OrderSide,
-  XauBotStrategy,
-} from '../src/types/trading.ts';
+import {DEFAULT_CUSTOM_STRATEGY} from '../src/services/customStrategyEngine.ts';
+import type {XauBotConfig} from '../src/types/trading.ts';
 
 export function createServerBotDefaultConfig(): XauBotConfig {
   return {
@@ -50,5 +30,6 @@ export function createServerBotDefaultConfig(): XauBotConfig {
     cooldownSeconds: 25,
     maxDailyLossDollars: 1200,
     minConfidence: 55,
+    customStrategy: DEFAULT_CUSTOM_STRATEGY,
   };
 }

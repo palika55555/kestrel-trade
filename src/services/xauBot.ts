@@ -1,6 +1,12 @@
 import {analyzeORB} from './orbAnalyzer';
 import {analyzeOrderFlow} from './orderFlowAnalyzer';
 import {
+  DEFAULT_CUSTOM_STRATEGY,
+  evaluateCustomStrategy,
+  type CustomStrategyEvalResult,
+} from './customStrategyEngine';
+import {evaluateKestrelApex, type KestrelApexResult} from './kestrelApexEngine';
+import {
   calculateBollinger,
   calculateEMA,
   calculateRSI,
@@ -60,6 +66,7 @@ export function createDefaultXauBotConfig(): XauBotConfig {
     cooldownSeconds: 25,
     maxDailyLossDollars: 1200,
     minConfidence: 55,
+    customStrategy: DEFAULT_CUSTOM_STRATEGY,
   };
 }
 
@@ -547,10 +554,33 @@ export function evaluateXauBotSignal(
   const nowMs = context?.nowMs ?? Date.now();
   const antiTilt = checkAntiTiltState(context?.closedTrades ?? [], config, nowMs);
 
+  const apexRes: KestrelApexResult | null =
+    config.strategy === 'KESTREL_APEX' ? evaluateKestrelApex(candles) : null;
+  const customRes: CustomStrategyEvalResult | null =
+    config.strategy === 'CUSTOM_AI'
+      ? evaluateCustomStrategy(candles, config.customStrategy)
+      : null;
+
   // Sub-strategy evaluator helper so individual strategies & SMART_ENSEMBLE share the exact same engines
   const evalSubStrategy = (
     strat: Exclude<XauBotStrategy, 'SMART_ENSEMBLE'>,
   ): {action: 'BUY' | 'SELL' | 'HOLD'; confidence: number; reason: string} => {
+    if (strat === 'KESTREL_APEX') {
+      const res = apexRes ?? evaluateKestrelApex(candles);
+      return {
+        action: res.action,
+        confidence: res.confidence,
+        reason: res.reason,
+      };
+    }
+    if (strat === 'CUSTOM_AI') {
+      const res = customRes ?? evaluateCustomStrategy(candles, config.customStrategy);
+      return {
+        action: res.action,
+        confidence: res.confidence,
+        reason: res.reason,
+      };
+    }
     if (strat === 'ORB_VWAP') {
       if (!orb) return {action: 'HOLD', confidence: 40, reason: 'Warming up ORB window...'};
       const conf = orb.confidenceScore;
@@ -799,16 +829,29 @@ export function evaluateXauBotSignal(
   );
   const macro = context?.macro ?? null;
 
+  const isReversalSetup =
+    selectedSubStrategy === 'LIQUIDITY_SWEEP_SMC' ||
+    selectedSubStrategy === 'BOLLINGER_REVERSION' ||
+    (action === 'BUY' && prevEma9 <= prevEma21 && ema9 > ema21) ||
+    (action === 'SELL' && prevEma9 >= prevEma21 && ema9 < ema21);
+  const hasRealExchangePrints = recentPrints.some((p) => p.source !== 'BBO_TICK');
+
+  const isKestrelApex = config.strategy === 'KESTREL_APEX';
+  const usesNativeEngine = isKestrelApex || config.strategy === 'CUSTOM_AI';
+
   // 1. Order Flow & Liquidity Confluence Gate across ALL strategies
-  if (flow && useOrderFlow && action !== 'HOLD') {
+  // Kestrel Apex & Custom AI skip candle-only BBO flow vetoes when no real exchange tape is present
+  if (flow && useOrderFlow && action !== 'HOLD' && (!usesNativeEngine || hasRealExchangePrints)) {
+    const vetoPenalty = hasRealExchangePrints ? 16 : 8;
+    const flowBoost = hasRealExchangePrints ? 8 : 5;
     if (action === 'BUY') {
       if (flow.buyPressurePct <= 41 && flow.bookImbalancePct < 48) {
-        confidence = Math.max(20, confidence - 16);
+        confidence = Math.max(20, confidence - vetoPenalty);
         reason = `Order Flow vetoed BUY (Sellers ${flow.sellPressurePct}%, Ask wall ${
           100 - flow.bookImbalancePct
         }%): ${reason}`;
       } else if (flow.buyPressurePct >= 54 || flow.bookImbalancePct >= 54) {
-        confidence = Math.min(96, confidence + 8);
+        confidence = Math.min(96, confidence + flowBoost);
         reason = `${reason} · Flow + (${flow.buyPressurePct}% Buyers, POC ${formatPrice(
           flow.pocPrice,
           2,
@@ -816,10 +859,10 @@ export function evaluateXauBotSignal(
       }
     } else if (action === 'SELL') {
       if (flow.buyPressurePct >= 59 && flow.bookImbalancePct > 52) {
-        confidence = Math.max(20, confidence - 16);
+        confidence = Math.max(20, confidence - vetoPenalty);
         reason = `Order Flow vetoed SELL (Buyers ${flow.buyPressurePct}%, Bid wall ${flow.bookImbalancePct}%): ${reason}`;
       } else if (flow.sellPressurePct >= 54 || flow.bookImbalancePct <= 46) {
-        confidence = Math.min(96, confidence + 8);
+        confidence = Math.min(96, confidence + flowBoost);
         reason = `${reason} · Flow + (${flow.sellPressurePct}% Sellers, POC ${formatPrice(
           flow.pocPrice,
           2,
@@ -836,10 +879,10 @@ export function evaluateXauBotSignal(
     const opposite = action === 'BUY' ? 'BEARISH' : 'BULLISH';
 
     if (tf15 === opposite && tf1h === opposite) {
-      confidence = Math.max(15, confidence - 18);
-      reason = `MTF veto (${tf15} 15m & ${tf1h} 1H counter-trend): ${reason}`;
+      confidence = Math.max(15, confidence - (isReversalSetup ? 8 : 14));
+      reason = `${isReversalSetup ? 'MTF counter-reversal' : 'MTF veto'} (${tf15} 15m & ${tf1h} 1H): ${reason}`;
     } else if (mtfBias === opposite) {
-      confidence = Math.max(20, confidence - 10);
+      confidence = Math.max(20, confidence - (isReversalSetup ? 5 : 8));
       reason = `${reason} · MTF caution (${mtfBias})`;
     } else if (mtfBias === desired) {
       confidence = Math.min(97, confidence + 9);
@@ -857,9 +900,20 @@ export function evaluateXauBotSignal(
       confidence = Math.min(98, confidence + boost);
       reason = `${reason} · Macro + (DXY ${macro.dxyChangePct >= 0 ? '+' : ''}${macro.dxyChangePct}%, GC basis ${macro.gcBasis >= 0 ? '+' : ''}${macro.gcBasis})`;
     } else if (macro.macroBias === opposite) {
-      const penalty = Math.abs(macro.macroScore) >= 6 ? 11 : 6;
+      const penalty = isReversalSetup ? 4 : Math.abs(macro.macroScore) >= 6 ? 9 : 5;
       confidence = Math.max(20, confidence - penalty);
       reason = `${reason} · Macro headwind (${macro.macroBias})`;
+    }
+  }
+
+  // Anti-chase bar-close structure check
+  if (action !== 'HOLD' && selectedSubStrategy !== 'BOLLINGER_REVERSION' && !usesNativeEngine) {
+    const lastBar = candles[idx];
+    const barSpan = Math.max(0.05, lastBar.high - lastBar.low);
+    const closePos = (lastBar.close - lastBar.low) / barSpan;
+    if ((action === 'BUY' && closePos < 0.25) || (action === 'SELL' && closePos > 0.75)) {
+      confidence = Math.max(18, confidence - 8);
+      reason = `${reason} · Weak bar close`;
     }
   }
 
@@ -899,7 +953,7 @@ export function evaluateXauBotSignal(
   }
 
   // 3c. Pro-Trader Execution Discipline: VWAP Overextension & PDH/PDL Exhaustion Guard
-  if (action !== 'HOLD') {
+  if (action !== 'HOLD' && !usesNativeEngine) {
     if (action === 'BUY' && instrument.price - vwap >= atrEst * 2.1) {
       confidence = Math.max(18, confidence - 8);
       reason = `${reason} · Extended above VWAP`;
@@ -1174,13 +1228,22 @@ export function evaluateXauBotSignal(
     action = 'HOLD';
   }
 
-  // ATR-aware SL & proportional TP scaling (protects against gold noise spikes)
+  // ATR-aware SL & proportional TP scaling (Kestrel Apex & Custom AI scale natively via engine brackets)
   const useAtrRisk = config.useAtrRiskScaling ?? true;
   const effectiveSl =
-    useAtrRisk && flow && flow.atr14 > 0
+    config.strategy === 'KESTREL_APEX' && apexRes
+      ? apexRes.slDollars
+      : config.strategy === 'CUSTOM_AI' && customRes
+      ? customRes.slDollars
+      : useAtrRisk && flow && flow.atr14 > 0
       ? Math.min(22, Math.max(config.stopLossDollars, round2(flow.atr14 * 1.25)))
       : config.stopLossDollars;
-  const effectiveTp = Math.max(config.takeProfitDollars, round2(effectiveSl * 1.9));
+  const effectiveTp =
+    config.strategy === 'KESTREL_APEX' && apexRes
+      ? apexRes.tpDollars
+      : config.strategy === 'CUSTOM_AI' && customRes
+      ? customRes.tpDollars
+      : Math.max(config.takeProfitDollars, round2(effectiveSl * 1.9));
   const effectiveLotSize = computeEffectiveBotLot(
     config,
     effectiveSl,
@@ -1298,6 +1361,8 @@ export interface XauBotAnalyticsSummary {
 }
 
 export const STRATEGY_LABELS: Record<XauBotStrategy, string> = {
+  KESTREL_APEX: 'Kestrel CLS 2026 (Sweep + FVG Reload)',
+  CUSTOM_AI: 'Custom AI / Studio Strategy',
   SMART_ENSEMBLE: 'Smart Regime Ensemble',
   ORB_VWAP: 'ORB Breakout + VWAP',
   LIQUIDITY_SWEEP_SMC: 'Liquidity Sweep + FVG',
@@ -1376,6 +1441,8 @@ export function computeXauBotStats(
   const avgLoss = losses > 0 ? grossLoss / losses : 0;
 
   const strategies: XauBotStrategy[] = [
+    'KESTREL_APEX',
+    'CUSTOM_AI',
     'SMART_ENSEMBLE',
     'ORB_VWAP',
     'LIQUIDITY_SWEEP_SMC',
@@ -1465,6 +1532,8 @@ export function adaptBotFromTradeHistory(
 
   // 1. Strategy rotation based on realized expectancy / exploration
   const strategies: XauBotStrategy[] = [
+    'KESTREL_APEX',
+    'CUSTOM_AI',
     'SMART_ENSEMBLE',
     'ORB_VWAP',
     'LIQUIDITY_SWEEP_SMC',
@@ -1483,33 +1552,39 @@ export function adaptBotFromTradeHistory(
     };
   });
   const curStat = byStrat.find((x) => x.strategy === current.strategy)!;
-  if (curStat.count >= 2 && (curStat.net < 0 || trailingLosses >= 2)) {
+  if (
+    current.strategy !== 'SMART_ENSEMBLE' &&
+    current.strategy !== 'KESTREL_APEX' &&
+    current.strategy !== 'CUSTOM_AI' &&
+    curStat.count >= 4 &&
+    (curStat.net < 0 || trailingLosses >= 3)
+  ) {
+    const ensembleStat = byStrat.find((x) => x.strategy === 'SMART_ENSEMBLE');
     const betterTested = byStrat
-      .filter((x) => x.strategy !== current.strategy && x.count >= 2 && x.avg > curStat.avg)
+      .filter((x) => x.strategy !== current.strategy && x.count >= 3 && x.avg > curStat.avg)
       .sort((a, b) => b.avg - a.avg)[0];
-    const untried = byStrat.find((x) => x.strategy !== current.strategy && x.count === 0);
-    const candidate = betterTested || untried;
+    const candidate = betterTested || ensembleStat;
     if (candidate) {
       next.strategy = candidate.strategy;
       changes.push(`Strategy: ${current.strategy} -> ${candidate.strategy}`);
       reasons.push(
         betterTested
           ? `${candidate.strategy} shows stronger avg expectancy (${round2(candidate.avg)} vs ${round2(curStat.avg)} USD/trade)`
-          : `${current.strategy} underperformed (${round2(curStat.net)} USD); rotating to test ${candidate.strategy}`,
+          : `${current.strategy} underperformed (${round2(curStat.net)} USD); restoring adaptive ${candidate.strategy}`,
       );
     }
   }
 
-  // 2. Confidence threshold tuning
-  if ((recent.length >= 3 && recentWinRate < 45) || trailingLosses >= 2) {
-    const raised = Math.min(85, current.minConfidence + 5);
+  // 2. Confidence threshold tuning (capped at 68% so reversal signals are never locked out)
+  if ((recent.length >= 4 && recentWinRate < 40) || trailingLosses >= 3) {
+    const raised = Math.min(68, current.minConfidence + 4);
     if (raised !== current.minConfidence) {
       next.minConfidence = raised;
       changes.push(`Min Confidence: ${current.minConfidence}% -> ${raised}%`);
       reasons.push(`Recent win rate ${recentWinRate.toFixed(0)}% triggered stricter signal filtering`);
     }
-  } else if (recent.length >= 4 && recentWinRate >= 70 && current.minConfidence > 50) {
-    const eased = Math.max(50, current.minConfidence - 5);
+  } else if (recent.length >= 4 && recentWinRate >= 65 && current.minConfidence > 52) {
+    const eased = Math.max(52, current.minConfidence - 4);
     if (eased !== current.minConfidence) {
       next.minConfidence = eased;
       changes.push(`Min Confidence: ${current.minConfidence}% -> ${eased}%`);
@@ -1606,6 +1681,8 @@ export function runWalkForwardBacktest(
   timeframeLabel: string = '15m',
 ): BacktestReport {
   const strategies: XauBotStrategy[] = [
+    'CUSTOM_AI',
+    'KESTREL_APEX',
     'SMART_ENSEMBLE',
     'ORB_VWAP',
     'LIQUIDITY_SWEEP_SMC',
@@ -1644,10 +1721,10 @@ export function runWalkForwardBacktest(
     let maxDrawdown = 0;
     const equityCurve: number[] = [0];
 
-    const startIdx = Math.min(Math.max(25, Math.floor(candles.length * 0.2)), candles.length - 5);
+    const warmupBars = Math.min(60, Math.max(25, Math.floor(candles.length * 0.2)));
+    const startIdx = Math.min(warmupBars, Math.max(1, candles.length - 5));
     for (let i = startIdx; i < candles.length; i++) {
       const bar = candles[i];
-      const historySlice = candles.slice(0, i + 1);
 
       // 1. Check SL/TP hit on current bar (worst-case conservative order: SL checked first)
       if (openPos) {
@@ -1688,8 +1765,11 @@ export function runWalkForwardBacktest(
         }
       }
 
-      // 2. Evaluate new signal at bar close if flat
+      // 2. Evaluate new signal at bar close if flat using a bounded rolling window
+      // so VWAP stays intraday-relevant and 2,500+ bar runs complete in <50ms.
       if (!openPos && i < candles.length - 1) {
+        const windowStart = Math.max(0, i - 160);
+        const historySlice = candles.slice(windowStart, i + 1);
         const simInst: Instrument = {
           ...instrument,
           price: bar.close,
@@ -1719,7 +1799,10 @@ export function runWalkForwardBacktest(
 
     return {
       strategy,
-      label: STRATEGY_LABELS[strategy],
+      label:
+        strategy === 'CUSTOM_AI'
+          ? baseConfig.customStrategy?.name || STRATEGY_LABELS.CUSTOM_AI
+          : STRATEGY_LABELS[strategy],
       trades: total,
       wins,
       losses,
@@ -1742,6 +1825,8 @@ export function runWalkForwardBacktest(
     symbol: instrument.symbol,
     barsTested: candles.length,
     timeframeLabel,
+    fromTime: candles[0]?.time,
+    toTime: candles[candles.length - 1]?.time,
     results,
     recommendedStrategy: sorted[0]?.strategy ?? 'SMART_ENSEMBLE',
     generatedAt: Date.now(),

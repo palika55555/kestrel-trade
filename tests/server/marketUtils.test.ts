@@ -11,9 +11,11 @@ import {
   detectSilverGoldSmt,
   isQuoteStale,
   roundToDecimals,
+  serverAdaptConfig,
   serverEmaLast,
   serverRsiLast,
 } from '../../server/marketUtils.ts';
+import {createServerBotDefaultConfig} from '../../server/botDefaults.ts';
 import {SEEDS} from '../../server/instruments.ts';
 import {candlesFromCloses} from '../helpers.ts';
 
@@ -202,5 +204,34 @@ describe('ECN commission & overnight rollover swap', () => {
     expect(computeOvernightSwapPnl('BUY', 0.1, tOpen, tNextDay, -11.4, 3.2)).toBe(-1.14);
     expect(computeOvernightSwapPnl('BUY', 0.1, tOpen, tFri, -11.4, 3.2)).toBe(-2.28);
     expect(computeOvernightSwapPnl('SELL', 0.1, tOpen, tFri, -11.4, 3.2)).toBe(0.64);
+  });
+});
+
+describe('serverAdaptConfig', () => {
+  it('preserves SMART_ENSEMBLE on a short losing streak and caps minConfidence at 68%', () => {
+    const baseCfg = {...createServerBotDefaultConfig(), strategy: 'SMART_ENSEMBLE' as const, minConfidence: 66};
+    const trades = [1, 2, 3].map((i) => ({
+      id: `t-${i}`,
+      positionId: `p-${i}`,
+      symbol: 'XAU/USD',
+      side: 'SELL' as const,
+      strategy: 'SMART_ENSEMBLE' as const,
+      quantity: 0.05,
+      entryPrice: 3520,
+      exitPrice: 3528,
+      grossPnl: -40,
+      fee: 0.35,
+      netPnl: -40.35,
+      exitAction: 'STOP_LOSS' as const,
+      confidenceAtEntry: 68,
+      stopLossDollars: 8,
+      takeProfitDollars: 16,
+      openedAt: 1_700_000_000_000 + i * 60_000,
+      closedAt: 1_700_000_030_000 + i * 60_000,
+    }));
+
+    const res = serverAdaptConfig(baseCfg, trades);
+    expect(res.nextConfig.strategy).toBe('SMART_ENSEMBLE');
+    expect(res.nextConfig.minConfidence).toBe(68);
   });
 });

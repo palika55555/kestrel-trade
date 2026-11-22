@@ -239,8 +239,54 @@ export function useServerBotControls({
     }
   };
 
+  const deployStrategyToServer247 = useCallback(
+    async (next: XauBotConfig, startImmediately = true): Promise<boolean> => {
+      const payload: XauBotConfig = {
+        ...next,
+        enabled: startImmediately ? true : next.enabled,
+      };
+      botMutationStampRef.current = Date.now();
+      userChoseBrowserModeRef.current = false;
+      setServer247Enabled(true);
+      setXauBotConfig({...payload, enabled: false});
+      if (!isOnline) {
+        setServer247Enabled(false);
+        setXauBotConfig(payload);
+        return false;
+      }
+      try {
+        const res = await fetch('/api/bot/config', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          await reportRejectedConfig(res);
+          return false;
+        }
+        const data = (await res.json()) as ServerBotState;
+        botMutationStampRef.current = Date.now();
+        setServerBotState(data);
+        appendBotLog(
+          'EXECUTION',
+          `Deployed ${payload.customStrategy?.name || payload.strategy} to 24/7 Server Worker (${payload.enabled ? 'ACTIVE' : 'READY'}).`,
+        );
+        emitNotification(
+          'Custom Strategy Deployed',
+          `${payload.customStrategy?.name || payload.strategy} is now active on 24/7 Server Worker.`,
+          'SYSTEM',
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [isOnline, appendBotLog, emitNotification],
+  );
+
   return {
     syncConfigToBot,
+    deployStrategyToServer247,
     handleToggleServer247,
     handleSyncBroker,
     handleToggleBrokerRouting,

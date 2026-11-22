@@ -112,8 +112,9 @@ export class Mt5BridgeClient {
       timeframe,
       count: String(count),
     });
+    const timeoutMs = count > 500 ? 7000 : 3500;
     const parsed = candlesResponseSchema.parse(
-      await this.request('GET', `/candles?${query.toString()}`, undefined, 3500),
+      await this.request('GET', `/candles?${query.toString()}`, undefined, timeoutMs),
     );
     return parsed.candles;
   }

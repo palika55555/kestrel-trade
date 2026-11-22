@@ -26,6 +26,13 @@ import type {
   OrderSide,
   XauBotStrategy,
 } from '../src/types/trading.ts';
+import {
+  DEFAULT_CUSTOM_STRATEGY,
+  evaluateCustomStrategy,
+  normalizeCustomStrategy,
+  type CustomStrategyEvalResult,
+} from '../src/services/customStrategyEngine.ts';
+import {evaluateKestrelApex, type KestrelApexResult} from '../src/services/kestrelApexEngine.ts';
 import {BrokerBridge} from './broker/brokerBridge.ts';
 import type {CTraderService} from './broker/ctrader/service.ts';
 import {createServerBotDefaultConfig} from './botDefaults.ts';
@@ -80,6 +87,7 @@ export class LiveMarketEngine {
   private seeds = new Map<string, InstrumentSeed>();
   private candleCache = new Map<string, Map<Timeframe, Candle[]>>();
   private candleFetchedAt = new Map<string, number>();
+  private deepCandleCache = new Map<string, {candles: Candle[]; fetchedAt: number}>();
   private recentPrints = new Map<string, MarketPrint[]>();
   private spreadTiers = new Map<string, SpreadTier[]>();
   private subscribers = new Set<express.Response>();
@@ -115,6 +123,7 @@ export class LiveMarketEngine {
   private mt5LastLiveAt = 0;
   private mt5LastBroadcastAt = 0;
   private mt5HadLiveFeed = false;
+  private xauCandlesBgAt = 0;
   private yahooInFlight = false;
   private cotPositioning: CotPositioning | null = null;
   private instFlowLastPollAt = 0;
@@ -302,6 +311,7 @@ export class LiveMarketEngine {
     setInterval(() => this.pollMt5Tick(), 500);
     setInterval(() => this.pollSwissquoteAndKraken(), 1000);
     setInterval(() => this.pollYahooQuotes(), 3000);
+    setInterval(() => void this.refreshXauCandlesBackground(), 15_000);
     setInterval(() => void this.broker.refreshIfRouting(), 10_000);
     setInterval(() => this.fetchEconomicCalendar(), 15 * 60_000);
     setInterval(() => this.fetchCftcCot(), 6 * 3600_000);
@@ -683,6 +693,19 @@ export class LiveMarketEngine {
 
   private async refreshMt5Candles() {
     if (!this.broker.isMt5Configured()) return;
+    await Promise.all([
+      this.fetchLiveCandles('XAU/USD', '5m').catch(() => {}),
+      this.fetchLiveCandles('XAU/USD', '15m').catch(() => {}),
+      this.fetchLiveCandles('XAU/USD', '1H').catch(() => {}),
+    ]);
+  }
+
+  private async refreshXauCandlesBackground() {
+    const now = Date.now();
+    const mt5Live = this.broker.isMt5Configured() && now - this.mt5LastLiveAt < 15_000;
+    const minIntervalMs = mt5Live ? 14_000 : 45_000;
+    if (now - this.xauCandlesBgAt < minIntervalMs) return;
+    this.xauCandlesBgAt = now;
     await Promise.all([
       this.fetchLiveCandles('XAU/USD', '5m').catch(() => {}),
       this.fetchLiveCandles('XAU/USD', '15m').catch(() => {}),
@@ -1369,10 +1392,37 @@ export class LiveMarketEngine {
         const orHigh = orbRange.orHigh > 0 ? orbRange.orHigh : xau.price + 5;
         const orLow = orbRange.orLow > 0 ? orbRange.orLow : xau.price - 5;
 
+        const lastBar = bars[bars.length - 1];
+        const lastBarRange = Math.max(0.05, lastBar.high - lastBar.low);
+        const lastClosePos = (lastBar.close - lastBar.low) / lastBarRange;
+
+        const apexRes: KestrelApexResult | null =
+          activeCfg.strategy === 'KESTREL_APEX' ? evaluateKestrelApex(bars) : null;
+        const customRes: CustomStrategyEvalResult | null =
+          activeCfg.strategy === 'CUSTOM_AI'
+            ? evaluateCustomStrategy(bars, activeCfg.customStrategy ?? DEFAULT_CUSTOM_STRATEGY)
+            : null;
+
         const evalSub = (strat: Exclude<XauBotStrategy, 'SMART_ENSEMBLE'>): {action: 'BUY' | 'SELL' | 'HOLD'; conf: number} => {
+          if (strat === 'KESTREL_APEX') {
+            const res = apexRes ?? evaluateKestrelApex(bars);
+            return {action: res.action, conf: res.confidence};
+          }
+          if (strat === 'CUSTOM_AI') {
+            const res =
+              customRes ??
+              evaluateCustomStrategy(bars, activeCfg.customStrategy ?? DEFAULT_CUSTOM_STRATEGY);
+            return {action: res.action, conf: res.confidence};
+          }
           if (strat === 'ORB_VWAP') {
-            if (xau.price > orHigh && xau.price >= vwap && rsi >= 50 && rsi <= 74) return {action: 'BUY', conf: 72};
-            if (xau.price < orLow && xau.price <= vwap && rsi <= 50 && rsi >= 26) return {action: 'SELL', conf: 72};
+            const bullOrb = xau.price > orHigh || (lastBar.low <= orHigh && lastBar.close > orHigh);
+            const bearOrb = xau.price < orLow || (lastBar.high >= orLow && lastBar.close < orLow);
+            if (bullOrb && xau.price >= vwap && rsi >= 50 && rsi <= 74 && lastBar.close >= lastBar.open) {
+              return {action: 'BUY', conf: 73};
+            }
+            if (bearOrb && xau.price <= vwap && rsi <= 50 && rsi >= 26 && lastBar.close <= lastBar.open) {
+              return {action: 'SELL', conf: 73};
+            }
             return {action: 'HOLD', conf: 42};
           }
           if (strat === 'EMA_MOMENTUM') {
@@ -1392,10 +1442,14 @@ export class LiveMarketEngine {
             return {action: 'HOLD', conf: 44};
           }
           if (strat === 'ORDERFLOW_LIQUIDITY') {
-            const nearSupport = xau.price >= vp.val - atr14 * 0.4 && xau.price <= vp.poc + atr14 * 0.6;
-            const nearResistance = xau.price <= vp.vah + atr14 * 0.4 && xau.price >= vp.poc - atr14 * 0.6;
-            if (buyPct >= 56 && xau.price >= vwap && (nearSupport || xau.price > vp.poc)) return {action: 'BUY', conf: 74};
-            if (buyPct <= 44 && xau.price <= vwap && (nearResistance || xau.price < vp.poc)) return {action: 'SELL', conf: 74};
+            const nearSupport = xau.price >= vp.val - atr14 * 0.45 && xau.price <= vp.poc + atr14 * 0.6;
+            const nearResistance = xau.price <= vp.vah + atr14 * 0.45 && xau.price >= vp.poc - atr14 * 0.6;
+            if (buyPct >= 56 && (xau.price >= vwap || (nearSupport && lastBar.close > lastBar.open))) {
+              return {action: 'BUY', conf: nearSupport ? 76 : 72};
+            }
+            if (buyPct <= 44 && (xau.price <= vwap || (nearResistance && lastBar.close < lastBar.open))) {
+              return {action: 'SELL', conf: nearResistance ? 76 : 72};
+            }
             return {action: 'HOLD', conf: 45};
           }
           // LIQUIDITY_SWEEP_SMC
@@ -1407,11 +1461,14 @@ export class LiveMarketEngine {
             const prev = bars[bars.length - 2];
             const minLow = Math.min(last.low, prev.low);
             const maxHigh = Math.max(last.high, prev.high);
-            if (minLow < swLow - atr14 * 0.08 && last.close > swLow && last.close > last.open) {
-              return {action: 'BUY', conf: atas.absorption === 'BULLISH_ABSORPTION' || atas.cvdDivergence === 'BULLISH' ? 84 : 74};
+            const body = Math.abs(last.close - last.open);
+            const lowerWick = Math.min(last.open, last.close) - last.low;
+            const upperWick = last.high - Math.max(last.open, last.close);
+            if (minLow < swLow - atr14 * 0.08 && last.close > swLow && (last.close > last.open || lowerWick > body * 1.1)) {
+              return {action: 'BUY', conf: atas.absorption === 'BULLISH_ABSORPTION' || atas.cvdDivergence === 'BULLISH' ? 84 : 76};
             }
-            if (maxHigh > swHigh + atr14 * 0.08 && last.close < swHigh && last.close < last.open) {
-              return {action: 'SELL', conf: atas.absorption === 'BEARISH_ABSORPTION' || atas.cvdDivergence === 'BEARISH' ? 84 : 74};
+            if (maxHigh > swHigh + atr14 * 0.08 && last.close < swHigh && (last.close < last.open || upperWick > body * 1.1)) {
+              return {action: 'SELL', conf: atas.absorption === 'BEARISH_ABSORPTION' || atas.cvdDivergence === 'BEARISH' ? 84 : 76};
             }
           }
           return {action: 'HOLD', conf: 42};
@@ -1456,12 +1513,23 @@ export class LiveMarketEngine {
           conf = single.conf;
         }
 
+        const isReversalSetup =
+          usedSubStrategy === 'LIQUIDITY_SWEEP_SMC' ||
+          usedSubStrategy === 'BOLLINGER_REVERSION' ||
+          (action === 'BUY' && prevEma9 <= prevEma21 && ema9 > ema21) ||
+          (action === 'SELL' && prevEma9 >= prevEma21 && ema9 < ema21);
+
+        const isKestrelApex = activeCfg.strategy === 'KESTREL_APEX';
+        const usesNativeEngine = isKestrelApex || activeCfg.strategy === 'CUSTOM_AI';
         if (action !== 'HOLD' && (activeCfg.useOrderFlowConfluence ?? true)) {
-          if (prints.length >= 4) {
-            if (action === 'BUY' && buyPct >= 56) conf += 8;
-            else if (action === 'BUY' && buyPct <= 40) conf -= 14;
-            else if (action === 'SELL' && buyPct <= 44) conf += 8;
-            else if (action === 'SELL' && buyPct >= 60) conf -= 14;
+          const hasRealPrints = prints.some((p) => p.source !== 'BBO_TICK');
+          if (prints.length >= (hasRealPrints ? 4 : 10) && (!usesNativeEngine || hasRealPrints)) {
+            const ofBoost = hasRealPrints ? 8 : 5;
+            const ofPenalty = hasRealPrints ? 14 : 6;
+            if (action === 'BUY' && buyPct >= 56) conf += ofBoost;
+            else if (action === 'BUY' && buyPct <= 40) conf -= ofPenalty;
+            else if (action === 'SELL' && buyPct <= 44) conf += ofBoost;
+            else if (action === 'SELL' && buyPct >= 60) conf -= ofPenalty;
           }
           if ((action === 'BUY' && vp.stackedImbalance === 'BULLISH_STACK') || (action === 'SELL' && vp.stackedImbalance === 'BEARISH_STACK')) {
             conf += 4;
@@ -1479,16 +1547,27 @@ export class LiveMarketEngine {
 
         if (action !== 'HOLD' && (activeCfg.useMtfConfluence ?? true) && mtfBull !== null && mtfBear !== null) {
           if ((action === 'BUY' && mtfBull) || (action === 'SELL' && mtfBear)) conf += 9;
-          else if ((action === 'BUY' && mtfBear) || (action === 'SELL' && mtfBull)) conf -= 16;
+          else if ((action === 'BUY' && mtfBear) || (action === 'SELL' && mtfBull)) {
+            conf -= isReversalSetup ? 6 : 12;
+          }
         }
 
         if (action !== 'HOLD' && (activeCfg.useMacroConfluence ?? true)) {
           if ((action === 'BUY' && macro.macroBias === 'BULLISH') || (action === 'SELL' && macro.macroBias === 'BEARISH')) conf += 6;
-          else if ((action === 'BUY' && macro.macroBias === 'BEARISH') || (action === 'SELL' && macro.macroBias === 'BULLISH')) conf -= 8;
+          else if ((action === 'BUY' && macro.macroBias === 'BEARISH') || (action === 'SELL' && macro.macroBias === 'BULLISH')) {
+            conf -= isReversalSetup ? 4 : 7;
+          }
+        }
+
+        // Anti-chase bar-close confirmation: avoid buying bottom-tick red bars or shorting top-tick green bars
+        if (action === 'BUY' && lastClosePos < 0.25 && usedSubStrategy !== 'BOLLINGER_REVERSION' && !usesNativeEngine) {
+          conf -= 8;
+        } else if (action === 'SELL' && lastClosePos > 0.75 && usedSubStrategy !== 'BOLLINGER_REVERSION' && !usesNativeEngine) {
+          conf -= 8;
         }
 
         // Pro Trader Discipline: VWAP Overextension & PDH/PDL Exhaustion Guard
-        if (action !== 'HOLD') {
+        if (action !== 'HOLD' && !usesNativeEngine) {
           if (action === 'BUY' && xau.price - vwap >= atr14 * 2.1) {
             conf -= 8; // Refuse chasing stretched tops far above VWAP
           } else if (action === 'SELL' && vwap - xau.price >= atr14 * 2.1) {
@@ -1587,14 +1666,26 @@ export class LiveMarketEngine {
           const fill = action === 'BUY' ? xau.ask : xau.bid;
           const sameSide = this.serverBot.positions.filter((p) => p.side === action);
           const closestDist = sameSide.length > 0 ? Math.min(...sameSide.map((p) => Math.abs(p.entryPrice - fill))) : 999;
+          const lastSameSideAt = sameSide.length > 0 ? Math.max(...sameSide.map((p) => p.openedAt)) : 0;
+          const minStackStep = Math.max(2.2, roundToDecimals((atr14 > 0 ? atr14 : 2.0) * 0.55, 2));
 
-          if (sameSide.length === 0 || closestDist >= 1.8 || (closestDist >= 0.9 && conf >= 80)) {
+          if (sameSide.length === 0 || (now - lastSameSideAt >= 60_000 && conf >= 72 && closestDist >= minStackStep)) {
             const tierIdx = sameSide.length;
             const tpMult = roundToDecimals(1 + tierIdx * 0.35, 2);
-            const effSl = (activeCfg.useAtrRiskScaling ?? true) && atr14 > 0
-              ? Math.min(22, Math.max(activeCfg.stopLossDollars, roundToDecimals(atr14 * 1.25, 2)))
-              : activeCfg.stopLossDollars;
-            const effTp = Math.max(activeCfg.takeProfitDollars, roundToDecimals(effSl * 1.9, 2));
+            const effSl =
+              activeCfg.strategy === 'KESTREL_APEX' && apexRes
+                ? apexRes.slDollars
+                : activeCfg.strategy === 'CUSTOM_AI' && customRes
+                ? customRes.slDollars
+                : (activeCfg.useAtrRiskScaling ?? true) && atr14 > 0
+                ? Math.min(22, Math.max(activeCfg.stopLossDollars, roundToDecimals(atr14 * 1.25, 2)))
+                : activeCfg.stopLossDollars;
+            const effTp =
+              activeCfg.strategy === 'KESTREL_APEX' && apexRes
+                ? apexRes.tpDollars
+                : activeCfg.strategy === 'CUSTOM_AI' && customRes
+                ? customRes.tpDollars
+                : Math.max(activeCfg.takeProfitDollars, roundToDecimals(effSl * 1.9, 2));
 
             // Dynamic Risk-% sizing + Anti-Tilt 50% recovery sizing after >=2 consecutive losses
             // Live routing sizes from the real account; the paper ledger is a simulated $100k base.
@@ -1822,6 +1913,9 @@ export class LiveMarketEngine {
     const merged: XauBotConfig = {
       ...this.serverBot.config,
       ...next,
+      ...(next.customStrategy
+        ? {customStrategy: normalizeCustomStrategy(next.customStrategy)}
+        : {}),
     };
     const wasEnabled = this.serverBot.enabled;
     const nowEnabled = next.enabled !== undefined ? next.enabled : merged.enabled;
@@ -2387,6 +2481,123 @@ export class LiveMarketEngine {
     const fallback = generateFallbackCandles(seed, timeframe, 120, currentPrice);
     tfMap.set(timeframe, fallback);
     return fallback;
+  }
+
+  /**
+   * Fetches deep historical OHLCV candles (up to 3000 bars) for Walk-Forward Strategy Backtesting.
+   * Uses the live MT5 terminal when configured, otherwise deep Yahoo Finance / Kraken history.
+   */
+  async fetchHistoricalCandles(
+    symbol: string,
+    timeframe: Timeframe,
+    limit = 1500,
+  ): Promise<Candle[]> {
+    const seed = this.seeds.get(symbol);
+    if (!seed) return [];
+
+    const clampedLimit = Math.max(50, Math.min(3000, Math.round(limit)));
+    const cacheKey = `${symbol}:${timeframe}:${clampedLimit}`;
+    const cached = this.deepCandleCache.get(cacheKey);
+    if (cached && cached.candles.length > 0 && Date.now() - cached.fetchedAt < 60_000) {
+      return cached.candles;
+    }
+
+    let parsed: Candle[] = [];
+    const mt5Active = symbol === 'XAU/USD' && this.broker.isMt5Configured();
+    if (mt5Active) {
+      const mt5Candles = await this.broker.fetchMt5Candles(timeframe, clampedLimit);
+      if (mt5Candles && mt5Candles.length > 0) {
+        const inst = this.instruments.get(symbol);
+        if (inst && inst.price > 0 && Date.now() - this.mt5LastLiveAt < 5000) {
+          const lastBar = mt5Candles[mt5Candles.length - 1];
+          lastBar.close = inst.price;
+          lastBar.high = Math.max(lastBar.high, inst.price);
+          lastBar.low = Math.min(lastBar.low, inst.price);
+        }
+        parsed = mt5Candles.slice(-clampedLimit);
+      }
+    }
+
+    if (parsed.length === 0 && seed.krakenPair) {
+      const intervalMap: Record<Timeframe, number> = {
+        '1m': 1,
+        '5m': 5,
+        '15m': 15,
+        '1H': 60,
+        '4H': 240,
+        '1D': 1440,
+      };
+      const data = await fetchJsonWithTimeout<KrakenOHLCResponse>(
+        `https://api.kraken.com/0/public/OHLC?pair=${seed.krakenPair}&interval=${intervalMap[timeframe]}`,
+        6500,
+      );
+      const key = data?.result
+        ? Object.keys(data.result).find((k) => k !== 'last')
+        : undefined;
+      const rows = key ? data?.result?.[key] : undefined;
+      if (rows && rows.length > 0) {
+        parsed = rows.slice(-clampedLimit).map((r) => ({
+          time: Number(r[0]),
+          open: roundToDecimals(parseFloat(r[1]), seed.decimals),
+          high: roundToDecimals(parseFloat(r[2]), seed.decimals),
+          low: roundToDecimals(parseFloat(r[3]), seed.decimals),
+          close: roundToDecimals(parseFloat(r[4]), seed.decimals),
+          volume: Math.round(parseFloat(r[6]) * 100) / 100,
+        }));
+      }
+    } else if (parsed.length === 0 && seed.yahooSymbol) {
+      const deepYahooParams: Record<Timeframe, {interval: string; range: string}> = {
+        '1m': {interval: '5m', range: '5d'},
+        '5m': {interval: '5m', range: '1mo'},
+        '15m': {interval: '15m', range: '1mo'},
+        '1H': {interval: '1h', range: '6mo'},
+        '4H': {interval: '1h', range: '1y'},
+        '1D': {interval: '1d', range: '2y'},
+      };
+      const {interval, range} = deepYahooParams[timeframe];
+      const data = await fetchJsonWithTimeout<YahooChartResponse>(
+        `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+          seed.yahooSymbol,
+        )}?range=${range}&interval=${interval}`,
+        7500,
+      );
+      const res = data?.chart?.result?.[0];
+      const timestamps = res?.timestamp || [];
+      const quote = res?.indicators?.quote?.[0];
+      if (timestamps.length > 0 && quote) {
+        const raw: Candle[] = [];
+        const currentInst = this.instruments.get(symbol);
+        const refMetaPrice = res?.meta?.regularMarketPrice;
+        const scale =
+          symbol === 'XAU/USD' && currentInst && refMetaPrice && refMetaPrice > 0
+            ? currentInst.price / refMetaPrice
+            : 1;
+
+        for (let i = 0; i < timestamps.length; i++) {
+          const o = quote.open?.[i];
+          const h = quote.high?.[i];
+          const l = quote.low?.[i];
+          const c = quote.close?.[i];
+          if (o == null || h == null || l == null || c == null) continue;
+          raw.push({
+            time: timestamps[i],
+            open: roundToDecimals(o * scale, seed.decimals),
+            high: roundToDecimals(h * scale, seed.decimals),
+            low: roundToDecimals(l * scale, seed.decimals),
+            close: roundToDecimals(c * scale, seed.decimals),
+            volume: Math.round(quote.volume?.[i] ?? 100),
+          });
+        }
+        parsed = (timeframe === '4H' ? aggregateCandles4H(raw) : raw).slice(-clampedLimit);
+      }
+    }
+
+    if (parsed.length > 0) {
+      this.deepCandleCache.set(cacheKey, {candles: parsed, fetchedAt: Date.now()});
+      return parsed;
+    }
+
+    return this.fetchLiveCandles(symbol, timeframe);
   }
 
   getMarkets(): Instrument[] {

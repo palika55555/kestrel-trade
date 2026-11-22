@@ -2,6 +2,7 @@ import React, {useMemo, useState} from 'react';
 import {
   Brain,
   Download,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
@@ -55,6 +56,25 @@ function formatDuration(ms: number): string {
   return `${hrs}h ${min % 60}m`;
 }
 
+type BacktestTimeframe = '5m' | '15m' | '1H' | '4H';
+type BacktestDepth = 220 | 500 | 1500 | 2500;
+
+const BACKTEST_TIMEFRAMES: BacktestTimeframe[] = ['5m', '15m', '1H', '4H'];
+const BACKTEST_DEPTHS: Array<{value: BacktestDepth; label: string}> = [
+  {value: 220, label: 'Live (220)'},
+  {value: 500, label: '500'},
+  {value: 1500, label: '1,500'},
+  {value: 2500, label: '2,500'},
+];
+
+function formatDateSpan(fromSec?: number, toSec?: number): string | null {
+  if (!fromSec || !toSec || toSec <= fromSec) return null;
+  const fmt = (s: number) =>
+    new Date(s * 1000).toLocaleDateString([], {month: 'short', day: 'numeric'});
+  const days = Math.max(1, Math.round(((toSec - fromSec) / 86400) * 10) / 10);
+  return `${fmt(fromSec)} – ${fmt(toSec)} (${days}d)`;
+}
+
 export const BotStatsView: React.FC<BotStatsViewProps> = ({
   xauInstrument,
   xauCandles = [],
@@ -72,9 +92,68 @@ export const BotStatsView: React.FC<BotStatsViewProps> = ({
   onClosePosition,
   onGoToLiveChart,
 }) => {
+  const initialBtTf: BacktestTimeframe =
+    timeframeLabel === '5m' || timeframeLabel === '15m' || timeframeLabel === '1H' || timeframeLabel === '4H'
+      ? timeframeLabel
+      : '15m';
+
   const [tradeFilter, setTradeFilter] = useState<'ALL' | 'WIN' | 'LOSS' | 'OPEN'>('ALL');
   const [hoveredPoint, setHoveredPoint] = useState<BotEquityPoint | null>(null);
   const [backtestReport, setBacktestReport] = useState<BacktestReport | null>(null);
+  const [btTimeframe, setBtTimeframe] = useState<BacktestTimeframe>(initialBtTf);
+  const [btDepth, setBtDepth] = useState<BacktestDepth>(1500);
+  const [btLoading, setBtLoading] = useState(false);
+  const [btError, setBtError] = useState<string | null>(null);
+
+  const handleRunBacktest = async () => {
+    if (!xauInstrument || btLoading) return;
+    setBtError(null);
+
+    const canUseChartDirectly =
+      btDepth === 220 && btTimeframe === timeframeLabel && xauCandles.length >= 35;
+
+    if (canUseChartDirectly) {
+      setBacktestReport(
+        runWalkForwardBacktest(xauInstrument, xauCandles, config, btTimeframe),
+      );
+      return;
+    }
+
+    if (!isOnline) {
+      if (xauCandles.length >= 35) {
+        setBtError(`Offline: tested on ${xauCandles.length} cached ${timeframeLabel} chart bars.`);
+        setBacktestReport(
+          runWalkForwardBacktest(xauInstrument, xauCandles, config, timeframeLabel),
+        );
+      } else {
+        setBtError('Offline: connect to fetch historical XAU/USD candles.');
+      }
+      return;
+    }
+
+    setBtLoading(true);
+    try {
+      const res = await fetch(
+        `/api/candles/${encodeURIComponent(xauInstrument.symbol)}?timeframe=${encodeURIComponent(btTimeframe)}&limit=${btDepth}`,
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {candles?: Candle[]; timeframe?: string};
+      const loaded = Array.isArray(data.candles) ? data.candles : [];
+      if (loaded.length < 35) {
+        throw new Error(`Insufficient historical candles (${loaded.length} bars)`);
+      }
+      setBacktestReport(
+        runWalkForwardBacktest(xauInstrument, loaded, config, data.timeframe || btTimeframe),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load historical candles';
+      setBtError(`History fetch failed (${msg}).`);
+    } finally {
+      setBtLoading(false);
+    }
+  };
 
   const stats = useMemo(
     () => computeXauBotStats(closedTrades, openBotPositions, xauInstrument),
@@ -536,27 +615,100 @@ export const BotStatsView: React.FC<BotStatsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-[#1E2636] pb-3">
           <div>
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Walk-Forward Strategy Backtester (Live Historical Candles)
+              Walk-Forward Strategy Backtester (Historical Gold Data)
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Zero-lookahead simulation across all 6 strategies on real {timeframeLabel} XAU/USD candles ({xauCandles.length} bars) including spread, fees, ATR SL/TP &amp; Auto BE.
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+              Zero-lookahead simulation across all 8 strategies on real {backtestReport ? `${backtestReport.timeframeLabel} (${backtestReport.barsTested.toLocaleString()} bars${formatDateSpan(backtestReport.fromTime, backtestReport.toTime) ? ` · ${formatDateSpan(backtestReport.fromTime, backtestReport.toTime)}` : ''})` : `${btTimeframe} (up to ${btDepth.toLocaleString()} bars)`} including spread, fees, ATR SL/TP &amp; Auto BE.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={!xauInstrument || xauCandles.length < 35}
-            onClick={() => {
-              if (!xauInstrument || xauCandles.length < 35) return;
-              setBacktestReport(
-                runWalkForwardBacktest(xauInstrument, xauCandles, config, timeframeLabel),
-              );
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 cursor-pointer transition-colors"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>Run Backtest ({xauCandles.length} bars)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onSelectStrategy && (
+              <button
+                type="button"
+                onClick={() =>
+                  onSelectStrategy(
+                    config.strategy === 'KESTREL_APEX' ? 'SMART_ENSEMBLE' : 'KESTREL_APEX',
+                  )
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  config.strategy === 'KESTREL_APEX'
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-[#263042] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B2232]'
+                }`}
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                <span>
+                  Kestrel CLS 2026: {config.strategy === 'KESTREL_APEX' ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            )}
+            <div
+              role="group"
+              aria-label="Backtest timeframe"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]"
+            >
+              {BACKTEST_TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => setBtTimeframe(tf)}
+                  className={`px-2 py-1 text-[11px] font-mono rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    btTimeframe === tf
+                      ? 'bg-white dark:bg-[#1C2434] text-slate-900 dark:text-white shadow-sm font-semibold'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+            <div
+              role="group"
+              aria-label="Backtest history depth"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]"
+            >
+              {BACKTEST_DEPTHS.map((d) => (
+                <button
+                  key={d.value}
+                  type="button"
+                  onClick={() => setBtDepth(d.value)}
+                  className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    btDepth === d.value
+                      ? 'bg-white dark:bg-[#1C2434] text-slate-900 dark:text-white shadow-sm font-semibold'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={!xauInstrument || btLoading}
+              onClick={() => {
+                void handleRunBacktest();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap shrink-0 tabular-nums"
+            >
+              {btLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {btLoading
+                  ? 'Loading history...'
+                  : `Run Backtest (${btDepth.toLocaleString()}×${btTimeframe})`}
+              </span>
+            </button>
+          </div>
         </div>
+
+        {btError && (
+          <div className="text-xs text-rose-600 dark:text-rose-400 bg-rose-50/60 dark:bg-rose-950/20 border border-rose-200/80 dark:border-rose-900/50 rounded-lg px-3 py-2">
+            {btError}
+          </div>
+        )}
 
         {backtestReport ? (
           <div className="overflow-x-auto">

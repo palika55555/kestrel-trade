@@ -36,4 +36,32 @@ describe('checkRequest', () => {
     expect(checkRequest({method: 'GET', host: '192.168.1.20:3000', origin: undefined}, hosts).ok).toBe(true);
     expect(checkRequest({method: 'GET', host: 'trader-pc:3000', origin: undefined}, hosts).ok).toBe(true);
   });
+
+  it('allows same-origin writes via nginx X-Forwarded-Host while rejecting foreign Origins', () => {
+    const hosts = allowedHostsFromEnv({
+      APP_URL: 'https://ais-dev-demo-123.europe-west2.run.app',
+    });
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          host: 'localhost:3000',
+          forwardedHost: 'ais-dev-demo-123.europe-west2.run.app',
+          origin: 'https://ais-dev-demo-123.europe-west2.run.app',
+        },
+        hosts,
+      ).ok,
+    ).toBe(true);
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          host: 'localhost:3000',
+          forwardedHost: 'ais-dev-demo-123.europe-west2.run.app',
+          origin: 'https://evil.example',
+        },
+        hosts,
+      ).ok,
+    ).toBe(false);
+  });
 });

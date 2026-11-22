@@ -88,7 +88,7 @@ class FakeMt5:
                 "close": 2400.0 + i * 0.5,
                 "tick_volume": 120 + i,
             }
-            for i in range(min(count, 12))
+            for i in range(min(count, 5000))
         ]
 
     def order_send(self, request: dict[str, Any]) -> Any:
@@ -210,6 +210,10 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError) as ctx:
             self.gw.candles({"symbol": ["XAUUSD"], "timeframe": ["2H"]})
         self.assertEqual(ctx.exception.status, 400)
+
+    def test_candles_supports_deep_history_above_500(self) -> None:
+        res = self.gw.candles({"symbol": ["XAUUSD"], "timeframe": ["15m"], "count": ["2000"]})
+        self.assertEqual(len(res["candles"]), 2000)
 
 
 class HttpTests(unittest.TestCase):

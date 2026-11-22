@@ -1,6 +1,7 @@
 import {describe, expect, it} from 'vitest';
 import {createServerBotDefaultConfig} from '../../server/botDefaults.ts';
 import {
+  aiStrategyRequestSchema,
   botConfigUpdateSchema,
   brokerModeSchema,
   calendarQuerySchema,
@@ -8,6 +9,7 @@ import {
   parseInput,
   positionRiskSchema,
 } from '../../server/validation.ts';
+import {DEFAULT_CUSTOM_STRATEGY} from '../../src/services/customStrategyEngine.ts';
 
 describe('botConfigUpdateSchema', () => {
   it('accepts a partial update with valid values', () => {
@@ -112,5 +114,26 @@ describe('calendarQuerySchema', () => {
   it('coerces query strings and falls back to 15 on garbage', () => {
     expect(calendarQuerySchema.parse({before: '30', after: 'abc'})).toEqual({before: 30, after: 15});
     expect(calendarQuerySchema.parse({before: '9999'})).toEqual({before: 15, after: 15});
+  });
+});
+
+describe('CUSTOM_AI & aiStrategyRequestSchema', () => {
+  it('accepts CUSTOM_AI strategy updates with normalized customStrategy config', () => {
+    const res = parseInput(botConfigUpdateSchema, {
+      strategy: 'CUSTOM_AI',
+      customStrategy: DEFAULT_CUSTOM_STRATEGY,
+    });
+    expect(res.ok).toBe(true);
+  });
+
+  it('validates AI strategy generation prompt requests', () => {
+    expect(
+      parseInput(aiStrategyRequestSchema, {
+        prompt: 'Sleduj VWAP pullback v smere EMA 9/21 trendu s 2.0R cielom',
+        focusModules: ['vwap_pullback', 'ema_momentum'],
+        preferredTimeframe: '15m',
+      }).ok,
+    ).toBe(true);
+    expect(parseInput(aiStrategyRequestSchema, {prompt: 'hi'}).ok).toBe(false);
   });
 });

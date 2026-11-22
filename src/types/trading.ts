@@ -229,12 +229,80 @@ export type GoldMarketRegime =
   | 'VOLATILE_REVERSAL';
 
 export type XauBotStrategy =
+  | 'KESTREL_APEX'
   | 'SMART_ENSEMBLE'
   | 'ORB_VWAP'
   | 'LIQUIDITY_SWEEP_SMC'
   | 'ORDERFLOW_LIQUIDITY'
   | 'EMA_MOMENTUM'
-  | 'BOLLINGER_REVERSION';
+  | 'BOLLINGER_REVERSION'
+  | 'CUSTOM_AI';
+
+export type CustomStrategyDirection = 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
+export type CustomStrategyTrendMode =
+  | 'NONE'
+  | 'HMA_SLOPE'
+  | 'EMA_CROSS'
+  | 'PRICE_VS_VWAP'
+  | 'STRUCTURE_HH_HL';
+export type CustomStrategySlMode = 'ATR' | 'FIXED';
+
+export interface CustomAiStrategyConfig {
+  name: string;
+  description: string;
+  aiPrompt?: string;
+  direction: CustomStrategyDirection;
+  // Trend & Regime Watch Filters
+  trendMode: CustomStrategyTrendMode;
+  hmaPeriod: number;
+  emaFast: number;
+  emaSlow: number;
+  adxMin: number;
+  requireDiAlign: boolean;
+  antiSpikeAtrRatio: number; // 0 = off, >1.0 = max ATR14/ATR50 spike ratio
+  // Entry Triggers (bot watches enabled triggers; first matching or aligned setup fires)
+  useLiquiditySweep: boolean;
+  sweepLookback: number;
+  sweepRequireNoCloseBreak: boolean;
+  sweepRequireDiscountPremium: boolean;
+  useFvgReload: boolean;
+  fvgLegLookback: number;
+  reloadMinPct: number;
+  reloadMaxPct: number;
+  useVwapPullback: boolean;
+  useEmaMomentum: boolean;
+  useRsiReversion: boolean;
+  rsiOversold: number;
+  rsiOverbought: number;
+  rsiBuyMax: number;
+  rsiSellMin: number;
+  useBollingerReversion: boolean;
+  bbPeriod: number;
+  bbStdDev: number;
+  useDonchianBreakout: boolean;
+  breakoutLookback: number;
+  usePocRetest: boolean;
+  pocLookback: number;
+  requireCandleReclaim: boolean;
+  // Execution & Risk Bracket
+  slMode: CustomStrategySlMode;
+  slAtrMult: number;
+  slMinDollars: number;
+  slMaxDollars: number;
+  fixedSlDollars: number;
+  rrRatio: number;
+  baseConfidence: number;
+  updatedAt?: number;
+}
+
+export interface SavedCustomStrategy {
+  id: string;
+  spec: CustomAiStrategyConfig;
+  rationale?: string;
+  watchSummary?: string;
+  actionSummary?: string;
+  savedAt: number;
+}
 
 export interface XauBotConfig {
   enabled: boolean;
@@ -264,6 +332,7 @@ export interface XauBotConfig {
   cooldownSeconds: number;
   maxDailyLossDollars: number;
   minConfidence: number;
+  customStrategy?: CustomAiStrategyConfig;
 }
 
 export interface BacktestStrategyResult {
@@ -284,6 +353,8 @@ export interface BacktestReport {
   symbol: string;
   barsTested: number;
   timeframeLabel: string;
+  fromTime?: number;
+  toTime?: number;
   results: BacktestStrategyResult[];
   recommendedStrategy: XauBotStrategy;
   generatedAt: number;
@@ -708,4 +779,4 @@ export interface ServerBotState {
   storagePersistent?: boolean;
 }
 
-export type ActiveTab = 'trade' | 'bot' | 'portfolio' | 'alerts' | 'reports' | 'security';
+export type ActiveTab = 'trade' | 'bot' | 'studio' | 'portfolio' | 'alerts' | 'reports' | 'security';

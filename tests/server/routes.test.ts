@@ -42,6 +42,11 @@ function makeFakeEngine() {
     ),
     getGoldMacro: vi.fn(() => ({macroScore: 0})),
     fetchLiveCandles: vi.fn(async (symbol: string) => (symbol === 'XAU/USD' ? [{time: 1, close: 2400}] : [])),
+    fetchHistoricalCandles: vi.fn(async (symbol: string, _tf: string, limit: number) =>
+      symbol === 'XAU/USD'
+        ? Array.from({length: Math.min(limit, 3000)}, (_, i) => ({time: 1_700_000_000 + i * 900, close: 2400}))
+        : [],
+    ),
     addSubscriber: vi.fn(),
     removeSubscriber: vi.fn(),
   };
@@ -176,6 +181,14 @@ describe('API routes', () => {
     expect((await fetch(`${base}/candles/NOPE`)).status).toBe(404);
   });
 
+  it('routes deep candle limits (>250) to fetchHistoricalCandles', async () => {
+    const res = await fetch(`${base}/candles/XAU%2FUSD?timeframe=15m&limit=1500`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(engine.fetchHistoricalCandles).toHaveBeenLastCalledWith('XAU/USD', '15m', 1500);
+    expect(body.candles).toHaveLength(1500);
+  });
+
   it('audits broker sync and refused arming without credentials', async () => {
     await post('/broker/sync', {});
     expect(audit.list()[0].action).toBe('BROKER_SYNC');
@@ -253,5 +266,26 @@ describe('API routes', () => {
     expect(res.status).toBe(200);
     expect(html).not.toContain('<script>');
     expect(audit.list().map((e) => e.action)).toContain('BROKER_CONNECTED');
+  });
+
+  it('validates /bot/ai-strategy prompts and surfaces clean 400 when GEMINI_API_KEY is missing', async () => {
+    const badRes = await post('/bot/ai-strategy', {prompt: 'hi'});
+    expect(badRes.status).toBe(400);
+    expect(audit.list()[0].action).toBe('REQUEST_REJECTED');
+
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const noKeyRes = await post('/bot/ai-strategy', {
+        prompt: 'Sleduj VWAP pullback v smere HMA trendu s 2.0R cielom a RSI filtrom',
+      });
+      expect(noKeyRes.status).toBe(400);
+      const body = await noKeyRes.json();
+      expect(body.error).toContain('GEMINI_API_KEY');
+    } finally {
+      if (prevKey !== undefined) {
+        process.env.GEMINI_API_KEY = prevKey;
+      }
+    }
   });
 });

@@ -302,6 +302,8 @@ export function serverAdaptConfig(
   const changes: string[] = [];
 
   const strats: XauBotStrategy[] = [
+    'KESTREL_APEX',
+    'CUSTOM_AI',
     'SMART_ENSEMBLE',
     'ORB_VWAP',
     'LIQUIDITY_SWEEP_SMC',
@@ -315,26 +317,33 @@ export function serverAdaptConfig(
     return {strategy: s, count: rows.length, net, avg: rows.length > 0 ? net / rows.length : 0};
   });
   const curStat = byStrat.find((x) => x.strategy === current.strategy);
-  if (curStat && curStat.count >= 2 && (curStat.net < 0 || trailingLosses >= 2)) {
+  if (
+    current.strategy !== 'SMART_ENSEMBLE' &&
+    current.strategy !== 'KESTREL_APEX' &&
+    current.strategy !== 'CUSTOM_AI' &&
+    curStat &&
+    curStat.count >= 4 &&
+    (curStat.net < 0 || trailingLosses >= 3)
+  ) {
+    const ensembleStat = byStrat.find((x) => x.strategy === 'SMART_ENSEMBLE');
     const better = byStrat
-      .filter((x) => x.strategy !== current.strategy && x.count >= 2 && x.avg > curStat.avg)
+      .filter((x) => x.strategy !== current.strategy && x.count >= 3 && x.avg > curStat.avg)
       .sort((a, b) => b.avg - a.avg)[0];
-    const fallback = current.strategy !== 'SMART_ENSEMBLE' ? byStrat.find((x) => x.strategy === 'SMART_ENSEMBLE') : undefined;
-    const candidate = better || fallback;
+    const candidate = better || ensembleStat;
     if (candidate) {
       next.strategy = candidate.strategy;
       changes.push(`Strategy ${current.strategy}->${candidate.strategy}`);
     }
   }
 
-  if ((recent.length >= 3 && recentWr < 45) || trailingLosses >= 2) {
-    const raised = Math.min(85, current.minConfidence + 5);
+  if ((recent.length >= 4 && recentWr < 40) || trailingLosses >= 3) {
+    const raised = Math.min(68, current.minConfidence + 4);
     if (raised !== current.minConfidence) {
       next.minConfidence = raised;
       changes.push(`MinConf ${current.minConfidence}%->${raised}%`);
     }
-  } else if (recent.length >= 4 && recentWr >= 70 && current.minConfidence > 50) {
-    const eased = Math.max(50, current.minConfidence - 5);
+  } else if (recent.length >= 4 && recentWr >= 65 && current.minConfidence > 52) {
+    const eased = Math.max(52, current.minConfidence - 4);
     if (eased !== current.minConfidence) {
       next.minConfidence = eased;
       changes.push(`MinConf ${current.minConfidence}%->${eased}%`);
