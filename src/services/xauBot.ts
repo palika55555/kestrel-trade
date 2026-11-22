@@ -554,11 +554,30 @@ export function evaluateXauBotSignal(
   const nowMs = context?.nowMs ?? Date.now();
   const antiTilt = checkAntiTiltState(context?.closedTrades ?? [], config, nowMs);
 
+  const customLiveFlow = flow
+    ? {
+        buyPressurePct: flow.buyPressurePct,
+        sellPressurePct: flow.sellPressurePct,
+        bookImbalancePct: flow.bookImbalancePct,
+        stackedImbalance: flow.stackedImbalance,
+        absorptionSignal: flow.absorptionSignal,
+        cvdDivergence: flow.cvdDivergence,
+        pocPrice: flow.pocPrice,
+        vahPrice: flow.vahPrice,
+        valPrice: flow.valPrice,
+        l2Top5BidPct: instCtx?.l2Top5BidPct,
+        l2FullBidPct: instCtx?.l2FullBidPct,
+        l2MicroTiltDollars: instCtx?.l2MicroTiltDollars,
+        l2WallVelocity: instCtx?.l2WallVelocity,
+        paxgBuyPct: instCtx?.paxgBuyPct,
+      }
+    : undefined;
+
   const apexRes: KestrelApexResult | null =
     config.strategy === 'KESTREL_APEX' ? evaluateKestrelApex(candles) : null;
   const customRes: CustomStrategyEvalResult | null =
     config.strategy === 'CUSTOM_AI'
-      ? evaluateCustomStrategy(candles, config.customStrategy)
+      ? evaluateCustomStrategy(candles, config.customStrategy, customLiveFlow)
       : null;
 
   // Sub-strategy evaluator helper so individual strategies & SMART_ENSEMBLE share the exact same engines
@@ -574,7 +593,9 @@ export function evaluateXauBotSignal(
       };
     }
     if (strat === 'CUSTOM_AI') {
-      const res = customRes ?? evaluateCustomStrategy(candles, config.customStrategy);
+      const res =
+        customRes ??
+        evaluateCustomStrategy(candles, config.customStrategy, customLiveFlow);
       return {
         action: res.action,
         confidence: res.confidence,

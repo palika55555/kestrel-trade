@@ -1,10 +1,33 @@
 import type {
   Candle,
   CustomAiStrategyConfig,
+  CustomStrategyAtasMode,
   CustomStrategyDirection,
   CustomStrategySlMode,
   CustomStrategyTrendMode,
 } from '../types/trading';
+
+export interface CustomLiveFlowContext {
+  buyPressurePct?: number;
+  sellPressurePct?: number;
+  bookImbalancePct?: number;
+  stackedImbalance?: 'BULLISH_STACK' | 'BEARISH_STACK' | 'NONE';
+  absorptionSignal?: 'BULLISH_ABSORPTION' | 'BEARISH_ABSORPTION' | 'NONE';
+  cvdDivergence?: 'BULLISH' | 'BEARISH' | 'NONE';
+  pocPrice?: number;
+  vahPrice?: number;
+  valPrice?: number;
+  l2Top5BidPct?: number;
+  l2FullBidPct?: number;
+  l2MicroTiltDollars?: number;
+  l2WallVelocity?:
+    | 'STACKING_BIDS'
+    | 'STACKING_ASKS'
+    | 'PULLING_BIDS'
+    | 'PULLING_ASKS'
+    | 'BALANCED';
+  paxgBuyPct?: number;
+}
 
 export interface CustomStrategyEvalResult {
   action: 'BUY' | 'SELL' | 'HOLD';
@@ -55,6 +78,11 @@ export const DEFAULT_CUSTOM_STRATEGY: CustomAiStrategyConfig = {
   usePocRetest: false,
   pocLookback: 48,
   requireCandleReclaim: true,
+  useAtasFlow: false,
+  atasMode: 'CONFLUENCE',
+  atasMinPressurePct: 56,
+  useDomWalls: false,
+  useLivePocVaLevels: false,
   slMode: 'ATR',
   slAtrMult: 1.5,
   slMinDollars: 6.0,
@@ -72,6 +100,33 @@ export interface CustomStrategyPresetItem {
 }
 
 export const CUSTOM_STRATEGY_PRESETS: CustomStrategyPresetItem[] = [
+  {
+    id: 'preset-atas-poc-dom',
+    label: 'ATAS Footprint + POC & DOM Sniper',
+    tagline: 'Živý ATAS Stacked Imbalance / Absorpcia + Live VAH/VAL/POC + DOM L2 steny · 2.0R',
+    spec: {
+      ...DEFAULT_CUSTOM_STRATEGY,
+      name: 'ATAS Footprint + POC & DOM Sniper',
+      description:
+        'Kombinuje živý ATAS Footprint (Stacked Imbalance, Absorpcia, CVD divergencia), živé VAH/VAL/POC hladiny a DOM Level 2 likviditné steny s trend filtrom.',
+      trendMode: 'PRICE_VS_VWAP',
+      adxMin: 14,
+      requireDiAlign: false,
+      useLiquiditySweep: false,
+      useVwapPullback: true,
+      usePocRetest: true,
+      pocLookback: 48,
+      useAtasFlow: true,
+      atasMode: 'CONFLUENCE',
+      atasMinPressurePct: 56,
+      useDomWalls: true,
+      useLivePocVaLevels: true,
+      requireCandleReclaim: true,
+      slAtrMult: 1.45,
+      rrRatio: 2.0,
+      baseConfidence: 78,
+    },
+  },
   {
     id: 'preset-poc-hh-hl',
     label: 'HH/HL + POC Retest Sniper',
@@ -215,6 +270,7 @@ const VALID_TRENDS: CustomStrategyTrendMode[] = [
   'STRUCTURE_HH_HL',
 ];
 const VALID_SL_MODES: CustomStrategySlMode[] = ['ATR', 'FIXED'];
+const VALID_ATAS_MODES: CustomStrategyAtasMode[] = ['CONFLUENCE', 'STRICT', 'TRIGGER'];
 
 export function normalizeCustomStrategy(
   input?: Partial<CustomAiStrategyConfig> | null,
@@ -316,6 +372,20 @@ export function normalizeCustomStrategy(
       typeof src.requireCandleReclaim === 'boolean'
         ? src.requireCandleReclaim
         : base.requireCandleReclaim,
+    useAtasFlow:
+      typeof src.useAtasFlow === 'boolean' ? src.useAtasFlow : base.useAtasFlow,
+    atasMode: VALID_ATAS_MODES.includes(src.atasMode as CustomStrategyAtasMode)
+      ? (src.atasMode as CustomStrategyAtasMode)
+      : base.atasMode,
+    atasMinPressurePct: Math.round(
+      clamp(Number(src.atasMinPressurePct ?? base.atasMinPressurePct), 50, 75, base.atasMinPressurePct),
+    ),
+    useDomWalls:
+      typeof src.useDomWalls === 'boolean' ? src.useDomWalls : base.useDomWalls,
+    useLivePocVaLevels:
+      typeof src.useLivePocVaLevels === 'boolean'
+        ? src.useLivePocVaLevels
+        : base.useLivePocVaLevels,
     slMode: VALID_SL_MODES.includes(src.slMode as CustomStrategySlMode)
       ? (src.slMode as CustomStrategySlMode)
       : base.slMode,
@@ -341,7 +411,8 @@ export function normalizeCustomStrategy(
     !normalized.useRsiReversion &&
     !normalized.useBollingerReversion &&
     !normalized.useDonchianBreakout &&
-    !normalized.usePocRetest
+    !normalized.usePocRetest &&
+    !(normalized.useAtasFlow && normalized.atasMode === 'TRIGGER')
   ) {
     normalized.useEmaMomentum = true;
   }
@@ -637,9 +708,86 @@ function detectMarketStructure(
   };
 }
 
+function computeCandleAtasProxy(candles: readonly Candle[]): {
+  buyPressurePct: number;
+  sellPressurePct: number;
+  stackedImbalance: 'BULLISH_STACK' | 'BEARISH_STACK' | 'NONE';
+  absorptionSignal: 'BULLISH_ABSORPTION' | 'BEARISH_ABSORPTION' | 'NONE';
+  cvdDivergence: 'BULLISH' | 'BEARISH' | 'NONE';
+} {
+  const recent = candles.slice(-6);
+  if (recent.length < 3) {
+    return {
+      buyPressurePct: 50,
+      sellPressurePct: 50,
+      stackedImbalance: 'NONE',
+      absorptionSignal: 'NONE',
+      cvdDivergence: 'NONE',
+    };
+  }
+
+  let avgVol = 0;
+  for (const c of recent) avgVol += Math.max(1, c.volume || 1);
+  avgVol /= recent.length;
+
+  let buyVolSum = 0;
+  let totalVolSum = 0;
+  const barDeltas: number[] = [];
+  for (const c of recent.slice(-3)) {
+    const vol = Math.max(1, c.volume || 1);
+    const span = Math.max(0.05, c.high - c.low);
+    const ratio = clamp((c.close - c.low) / span, 0.08, 0.92, 0.5);
+    buyVolSum += vol * ratio;
+    totalVolSum += vol;
+    barDeltas.push(vol * (ratio * 2 - 1));
+  }
+
+  const buyPressurePct = Math.round((buyVolSum / Math.max(1, totalVolSum)) * 100);
+  const sellPressurePct = 100 - buyPressurePct;
+
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+  const lastVol = Math.max(1, last.volume || 1);
+  const lastBody = Math.abs(last.close - last.open);
+  const lowerWick = Math.min(last.open, last.close) - last.low;
+  const upperWick = last.high - Math.max(last.open, last.close);
+  const span = Math.max(0.05, last.high - last.low);
+  const closePos = (last.close - last.low) / span;
+
+  let stackedImbalance: 'BULLISH_STACK' | 'BEARISH_STACK' | 'NONE' = 'NONE';
+  if (barDeltas[1] > 0 && barDeltas[2] > 0 && buyPressurePct >= 62) {
+    stackedImbalance = 'BULLISH_STACK';
+  } else if (barDeltas[1] < 0 && barDeltas[2] < 0 && sellPressurePct >= 62) {
+    stackedImbalance = 'BEARISH_STACK';
+  }
+
+  let absorptionSignal: 'BULLISH_ABSORPTION' | 'BEARISH_ABSORPTION' | 'NONE' = 'NONE';
+  if (lowerWick >= lastBody * 1.25 && closePos >= 0.52 && lastVol >= avgVol * 1.15) {
+    absorptionSignal = 'BULLISH_ABSORPTION';
+  } else if (upperWick >= lastBody * 1.25 && closePos <= 0.48 && lastVol >= avgVol * 1.15) {
+    absorptionSignal = 'BEARISH_ABSORPTION';
+  }
+
+  let cvdDivergence: 'BULLISH' | 'BEARISH' | 'NONE' = 'NONE';
+  if (last.low < prev.low && barDeltas[2] > barDeltas[1] && closePos > 0.5) {
+    cvdDivergence = 'BULLISH';
+  } else if (last.high > prev.high && barDeltas[2] < barDeltas[1] && closePos < 0.5) {
+    cvdDivergence = 'BEARISH';
+  }
+
+  return {
+    buyPressurePct,
+    sellPressurePct,
+    stackedImbalance,
+    absorptionSignal,
+    cvdDivergence,
+  };
+}
+
 export function evaluateCustomStrategy(
   candles: readonly Candle[],
   rawSpec?: Partial<CustomAiStrategyConfig> | null,
+  liveFlow?: CustomLiveFlowContext | null,
 ): CustomStrategyEvalResult {
   const spec = normalizeCustomStrategy(rawSpec);
   const minRequired = Math.max(30, spec.emaSlow + 4, spec.bbPeriod + 2);
@@ -949,31 +1097,183 @@ export function evaluateCustomStrategy(
     }
   }
 
-  // Rule 8: Volume Profile POC Retest & Rejection
+  // Rule 8: Volume Profile POC Retest & Rejection (candle profile + optional live ATAS VAH/VAL/POC)
   if (spec.usePocRetest) {
-    const poc = computeVolumeProfilePoc(candles, spec.pocLookback, atr);
+    const poc =
+      spec.useLivePocVaLevels && liveFlow?.pocPrice && liveFlow.pocPrice > 0
+        ? liveFlow.pocPrice
+        : computeVolumeProfilePoc(candles, spec.pocLookback, atr);
+    const valLevel =
+      spec.useLivePocVaLevels && liveFlow?.valPrice && liveFlow.valPrice > 0
+        ? liveFlow.valPrice
+        : null;
+    const vahLevel =
+      spec.useLivePocVaLevels && liveFlow?.vahPrice && liveFlow.vahPrice > 0
+        ? liveFlow.vahPrice
+        : null;
     const zone = Math.max(0.4, atr * 0.35);
-    const touchedPocFromAbove = b.low <= poc + zone || prev.low <= poc + zone;
-    const heldAbovePoc = b.close > poc && b.close > b.open && prev.close >= poc - atr * 0.65;
-    const touchedPocFromBelow = b.high >= poc - zone || prev.high >= poc - zone;
-    const rejectedBelowPoc = b.close < poc && b.close < b.open && prev.close <= poc + atr * 0.65;
 
-    if (allowBull && touchedPocFromAbove && heldAbovePoc && bullCandleOk && rsi14 <= spec.rsiBuyMax) {
-      buyRules.push(`POC Retest Bounce (${poc.toFixed(2)})`);
+    const bullLevels = valLevel ? [poc, valLevel] : [poc];
+    const bearLevels = vahLevel ? [poc, vahLevel] : [poc];
+
+    const matchedBullLevel = bullLevels.find((lvl) => {
+      const touched = b.low <= lvl + zone || prev.low <= lvl + zone;
+      const held = b.close > lvl && b.close > b.open && prev.close >= lvl - atr * 0.65;
+      return touched && held;
+    });
+    const matchedBearLevel = bearLevels.find((lvl) => {
+      const touched = b.high >= lvl - zone || prev.high >= lvl - zone;
+      const rejected = b.close < lvl && b.close < b.open && prev.close <= lvl + atr * 0.65;
+      return touched && rejected;
+    });
+
+    if (allowBull && matchedBullLevel !== undefined && bullCandleOk && rsi14 <= spec.rsiBuyMax) {
+      const lbl = valLevel && matchedBullLevel === valLevel ? 'VAL' : 'POC';
+      buyRules.push(`${lbl} Retest Bounce (${matchedBullLevel.toFixed(2)})`);
     }
-    if (allowBear && touchedPocFromBelow && rejectedBelowPoc && bearCandleOk && rsi14 >= spec.rsiSellMin) {
-      sellRules.push(`POC Retest Reject (${poc.toFixed(2)})`);
+    if (allowBear && matchedBearLevel !== undefined && bearCandleOk && rsi14 >= spec.rsiSellMin) {
+      const lbl = vahLevel && matchedBearLevel === vahLevel ? 'VAH' : 'POC';
+      sellRules.push(`${lbl} Retest Reject (${matchedBearLevel.toFixed(2)})`);
     }
   }
 
+  // Rule 9: ATAS Footprint / CVD / Order Flow Integration
+  const proxyAtas = computeCandleAtasProxy(candles);
+  const atasBuyPct =
+    typeof liveFlow?.buyPressurePct === 'number'
+      ? liveFlow.buyPressurePct
+      : proxyAtas.buyPressurePct;
+  const atasSellPct =
+    typeof liveFlow?.sellPressurePct === 'number'
+      ? liveFlow.sellPressurePct
+      : proxyAtas.sellPressurePct;
+  const atasStack = liveFlow?.stackedImbalance ?? proxyAtas.stackedImbalance;
+  const atasAbsorb = liveFlow?.absorptionSignal ?? proxyAtas.absorptionSignal;
+  const atasCvdDiv = liveFlow?.cvdDivergence ?? proxyAtas.cvdDivergence;
+
+  const atasBullTrigger =
+    atasStack === 'BULLISH_STACK' ||
+    atasAbsorb === 'BULLISH_ABSORPTION' ||
+    atasCvdDiv === 'BULLISH';
+  const atasBearTrigger =
+    atasStack === 'BEARISH_STACK' ||
+    atasAbsorb === 'BEARISH_ABSORPTION' ||
+    atasCvdDiv === 'BEARISH';
+
+  if (spec.useAtasFlow && spec.atasMode === 'TRIGGER') {
+    if (allowBull && atasBullTrigger && atasBuyPct >= spec.atasMinPressurePct && bullCandleOk && rsi14 <= spec.rsiBuyMax) {
+      const sig =
+        atasStack === 'BULLISH_STACK'
+          ? 'ATAS Stacked Imbalance'
+          : atasAbsorb === 'BULLISH_ABSORPTION'
+          ? 'ATAS Bid Absorption'
+          : 'ATAS CVD Bullish Div';
+      buyRules.push(`${sig} (${atasBuyPct}% Buy)`);
+    }
+    if (allowBear && atasBearTrigger && atasSellPct >= spec.atasMinPressurePct && bearCandleOk && rsi14 >= spec.rsiSellMin) {
+      const sig =
+        atasStack === 'BEARISH_STACK'
+          ? 'ATAS Stacked Imbalance'
+          : atasAbsorb === 'BEARISH_ABSORPTION'
+          ? 'ATAS Ask Absorption'
+          : 'ATAS CVD Bearish Div';
+      sellRules.push(`${sig} (${atasSellPct}% Sell)`);
+    }
+  }
+
+  const applyAtasAndDomGates = (side: 'BUY' | 'SELL', rules: string[]): {blockedReason?: string; bonus: number; tags: string[]} => {
+    let bonus = 0;
+    const tags: string[] = [];
+
+    if (spec.useAtasFlow) {
+      const alignedSignal = side === 'BUY' ? atasBullTrigger : atasBearTrigger;
+      const opposingSignal =
+        side === 'BUY'
+          ? atasStack === 'BEARISH_STACK' || atasAbsorb === 'BEARISH_ABSORPTION'
+          : atasStack === 'BULLISH_STACK' || atasAbsorb === 'BULLISH_ABSORPTION';
+      const pressureOk =
+        side === 'BUY'
+          ? atasBuyPct >= spec.atasMinPressurePct
+          : atasSellPct >= spec.atasMinPressurePct;
+
+      if (opposingSignal) {
+        return {
+          blockedReason: `${spec.name}: ATAS Flow vetoed ${side} (${atasStack !== 'NONE' ? atasStack : atasAbsorb})`,
+          bonus: 0,
+          tags,
+        };
+      }
+      if (spec.atasMode === 'STRICT' && !alignedSignal && !pressureOk) {
+        return {
+          blockedReason: `${spec.name}: Waiting ATAS ${side} confirmation (${side === 'BUY' ? atasBuyPct : atasSellPct}% < ${spec.atasMinPressurePct}%)`,
+          bonus: 0,
+          tags,
+        };
+      }
+      if (alignedSignal || pressureOk) {
+        bonus += alignedSignal ? 6 : 3;
+        tags.push(`ATAS ${side === 'BUY' ? atasBuyPct : atasSellPct}%`);
+      }
+    }
+
+    if (spec.useDomWalls && liveFlow) {
+      const vel = liveFlow.l2WallVelocity ?? 'BALANCED';
+      const top5Bid = liveFlow.l2Top5BidPct;
+      if (side === 'BUY') {
+        if (vel === 'STACKING_ASKS' || vel === 'PULLING_BIDS' || (typeof top5Bid === 'number' && top5Bid <= 35)) {
+          return {
+            blockedReason: `${spec.name}: DOM L2 Ask pressure (${vel}${typeof top5Bid === 'number' ? ` · Bid ${top5Bid}%` : ''})`,
+            bonus: 0,
+            tags,
+          };
+        }
+        if (vel === 'STACKING_BIDS' || vel === 'PULLING_ASKS' || (typeof top5Bid === 'number' && top5Bid >= 60)) {
+          bonus += 4;
+          tags.push(`DOM Bid ${typeof top5Bid === 'number' ? `${top5Bid}%` : vel}`);
+        }
+      } else {
+        if (vel === 'STACKING_BIDS' || vel === 'PULLING_ASKS' || (typeof top5Bid === 'number' && top5Bid >= 65)) {
+          return {
+            blockedReason: `${spec.name}: DOM L2 Bid support (${vel}${typeof top5Bid === 'number' ? ` · Bid ${top5Bid}%` : ''})`,
+            bonus: 0,
+            tags,
+          };
+        }
+        if (vel === 'STACKING_ASKS' || vel === 'PULLING_BIDS' || (typeof top5Bid === 'number' && top5Bid <= 40)) {
+          bonus += 4;
+          tags.push(`DOM Ask ${typeof top5Bid === 'number' ? `${100 - top5Bid}%` : vel}`);
+        }
+      }
+    }
+
+    void rules;
+    return {bonus, tags};
+  };
+
   if (buyRules.length > 0 && sellRules.length === 0) {
-    const bonus = Math.min(12, (buyRules.length - 1) * 5 + (adxNow >= 22 ? 4 : 0));
+    const gate = applyAtasAndDomGates('BUY', buyRules);
+    if (gate.blockedReason) {
+      return {
+        action: 'HOLD',
+        confidence: 43,
+        reason: gate.blockedReason,
+        matchedRules: [],
+        atr14: round2(atr),
+        adx14: round2(adxNow),
+        rsi14: Number(rsi14.toFixed(1)),
+        vwap: round2(vwap),
+        slDollars,
+        tpDollars,
+      };
+    }
+    const bonus = Math.min(14, (buyRules.length - 1) * 5 + (adxNow >= 22 ? 4 : 0) + gate.bonus);
     const conf = Math.max(30, Math.min(96, spec.baseConfidence + bonus));
+    const allTags = [...buyRules, ...gate.tags];
     return {
       action: 'BUY',
       confidence: conf,
-      reason: `${spec.name}: ${buyRules.join(' + ')} (ADX ${adxNow.toFixed(0)} · RSI ${rsi14.toFixed(0)})`,
-      matchedRules: buyRules,
+      reason: `${spec.name}: ${allTags.join(' + ')} (ADX ${adxNow.toFixed(0)} · RSI ${rsi14.toFixed(0)})`,
+      matchedRules: allTags,
       atr14: round2(atr),
       adx14: round2(adxNow),
       rsi14: Number(rsi14.toFixed(1)),
@@ -984,13 +1284,29 @@ export function evaluateCustomStrategy(
   }
 
   if (sellRules.length > 0 && buyRules.length === 0) {
-    const bonus = Math.min(12, (sellRules.length - 1) * 5 + (adxNow >= 22 ? 4 : 0));
+    const gate = applyAtasAndDomGates('SELL', sellRules);
+    if (gate.blockedReason) {
+      return {
+        action: 'HOLD',
+        confidence: 43,
+        reason: gate.blockedReason,
+        matchedRules: [],
+        atr14: round2(atr),
+        adx14: round2(adxNow),
+        rsi14: Number(rsi14.toFixed(1)),
+        vwap: round2(vwap),
+        slDollars,
+        tpDollars,
+      };
+    }
+    const bonus = Math.min(14, (sellRules.length - 1) * 5 + (adxNow >= 22 ? 4 : 0) + gate.bonus);
     const conf = Math.max(30, Math.min(96, spec.baseConfidence + bonus));
+    const allTags = [...sellRules, ...gate.tags];
     return {
       action: 'SELL',
       confidence: conf,
-      reason: `${spec.name}: ${sellRules.join(' + ')} (ADX ${adxNow.toFixed(0)} · RSI ${rsi14.toFixed(0)})`,
-      matchedRules: sellRules,
+      reason: `${spec.name}: ${allTags.join(' + ')} (ADX ${adxNow.toFixed(0)} · RSI ${rsi14.toFixed(0)})`,
+      matchedRules: allTags,
       atr14: round2(atr),
       adx14: round2(adxNow),
       rsi14: Number(rsi14.toFixed(1)),

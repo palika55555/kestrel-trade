@@ -246,6 +246,7 @@ export type CustomStrategyTrendMode =
   | 'PRICE_VS_VWAP'
   | 'STRUCTURE_HH_HL';
 export type CustomStrategySlMode = 'ATR' | 'FIXED';
+export type CustomStrategyAtasMode = 'CONFLUENCE' | 'STRICT' | 'TRIGGER';
 
 export interface CustomAiStrategyConfig {
   name: string;
@@ -284,6 +285,12 @@ export interface CustomAiStrategyConfig {
   usePocRetest: boolean;
   pocLookback: number;
   requireCandleReclaim: boolean;
+  // Live ATAS Footprint, CVD, Order Flow & DOM Level 2 Filters
+  useAtasFlow: boolean;
+  atasMode: CustomStrategyAtasMode;
+  atasMinPressurePct: number;
+  useDomWalls: boolean;
+  useLivePocVaLevels: boolean;
   // Execution & Risk Bracket
   slMode: CustomStrategySlMode;
   slAtrMult: number;

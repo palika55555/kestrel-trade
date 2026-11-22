@@ -553,5 +553,66 @@ describe('evaluateXauBotSignal pro-desk institutional gates', () => {
     });
     expect(pocRes.action).toBe('BUY');
     expect(pocRes.reason).toContain('POC Retest Bounce');
+
+    // ATAS Footprint STRICT / TRIGGER + DOM L2 Walls + Live VAL Bounce
+    const atasBaseCandles = makeBullTrendCandles();
+    const lastA = atasBaseCandles[atasBaseCandles.length - 1];
+    atasBaseCandles.push({
+      time: lastA.time + 300,
+      open: lastA.close - 0.8,
+      high: lastA.close + 1.6,
+      low: lastA.close - 1.4,
+      close: lastA.close + 1.2,
+      volume: 420,
+    });
+
+    const atasTriggerSpec = {
+      ...DEFAULT_CUSTOM_STRATEGY,
+      name: 'ATAS Trigger + DOM Test',
+      trendMode: 'NONE' as const,
+      adxMin: 0,
+      requireDiAlign: false,
+      antiSpikeAtrRatio: 0,
+      requireCandleReclaim: true,
+      useLiquiditySweep: false,
+      useFvgReload: false,
+      useVwapPullback: false,
+      useEmaMomentum: false,
+      usePocRetest: false,
+      useAtasFlow: true,
+      atasMode: 'TRIGGER' as const,
+      atasMinPressurePct: 58,
+      useDomWalls: true,
+      useLivePocVaLevels: true,
+    };
+
+    const atasBuyRes = evaluateCustomStrategy(atasBaseCandles, atasTriggerSpec, {
+      buyPressurePct: 68,
+      sellPressurePct: 32,
+      stackedImbalance: 'BULLISH_STACK',
+      absorptionSignal: 'BULLISH_ABSORPTION',
+      cvdDivergence: 'BULLISH',
+      valPrice: lastA.close - 1.0,
+      pocPrice: lastA.close + 0.5,
+      vahPrice: lastA.close + 4.0,
+      l2Top5BidPct: 64,
+      l2WallVelocity: 'STACKING_BIDS',
+    });
+    expect(atasBuyRes.action).toBe('BUY');
+    expect(atasBuyRes.confidence).toBeGreaterThanOrEqual(80);
+    expect(atasBuyRes.reason).toContain('ATAS');
+
+    // DOM Ask wall stacking against BUY must block when useDomWalls = true
+    const domBlockedRes = evaluateCustomStrategy(atasBaseCandles, atasTriggerSpec, {
+      buyPressurePct: 68,
+      sellPressurePct: 32,
+      stackedImbalance: 'BULLISH_STACK',
+      absorptionSignal: 'NONE',
+      cvdDivergence: 'NONE',
+      l2Top5BidPct: 35,
+      l2WallVelocity: 'STACKING_ASKS',
+    });
+    expect(domBlockedRes.action).toBe('HOLD');
   });
 });
+

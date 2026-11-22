@@ -458,6 +458,8 @@ export default function App() {
             macro={goldMacro}
             institutional={institutionalGold}
             calendar={calendarSnapshot}
+            xauRecentPrints={xauRecentPrints}
+            pendingOrders={pendingOrders}
             onApplyStrategy={async (nextCfg) => {
               await syncConfigToBot(nextCfg);
               appendBotLog(

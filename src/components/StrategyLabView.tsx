@@ -1,9 +1,11 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useId, useMemo, useRef, useState} from 'react';
 import {
+  Activity,
   BookmarkPlus,
   Bot,
   CheckCircle2,
   Cpu,
+  HelpCircle,
   Loader2,
   Pause,
   Play,
@@ -16,13 +18,16 @@ import {
   DEFAULT_CUSTOM_STRATEGY,
   evaluateCustomStrategy,
   normalizeCustomStrategy,
+  type CustomLiveFlowContext,
 } from '../services/customStrategyEngine';
+import {analyzeOrderFlow} from '../services/orderFlowAnalyzer';
 import {formatCurrency, formatPrice} from '../services/tradingMath';
 import {evaluateXauBotSignal, runWalkForwardBacktest} from '../services/xauBot';
 import type {
   BacktestReport,
   Candle,
   CustomAiStrategyConfig,
+  CustomStrategyAtasMode,
   CustomStrategyDirection,
   CustomStrategySlMode,
   CustomStrategyTrendMode,
@@ -30,6 +35,8 @@ import type {
   InstitutionalGoldContext,
   Instrument,
   MacroGoldContext,
+  MarketPrint,
+  PendingOrder,
   SavedCustomStrategy,
   Timeframe,
   XauBotConfig,
@@ -38,6 +45,8 @@ import type {
 interface StrategyLabViewProps {
   xauInstrument: Instrument | null;
   xauCandles: Candle[];
+  xauRecentPrints?: MarketPrint[];
+  pendingOrders?: PendingOrder[];
   timeframeLabel?: string;
   config: XauBotConfig;
   server247Enabled: boolean;
@@ -64,21 +73,84 @@ const BACKTEST_DEPTHS: Array<{value: BacktestDepth; label: string}> = [
   {value: 2500, label: '2,500'},
 ];
 
-const FOCUS_MODULE_OPTIONS: Array<{id: string; label: string}> = [
-  {id: 'structure_hh_hl', label: 'HH/HL Štruktúra'},
-  {id: 'poc_retest', label: 'POC Retest'},
-  {id: 'liquidity_sweep', label: 'Liquidity Sweep'},
-  {id: 'fvg_reload', label: 'FVG + Reload'},
-  {id: 'vwap_pullback', label: 'VWAP Pullback'},
-  {id: 'ema_momentum', label: 'EMA Momentum'},
-  {id: 'rsi_reversion', label: 'RSI Extrémy'},
-  {id: 'bollinger', label: 'Bollinger Bands'},
-  {id: 'donchian_breakout', label: 'Range Breakout'},
-  {id: 'hma_trend', label: 'HMA Trend'},
-  {id: 'adx_filter', label: 'ADX Filter'},
+const FOCUS_MODULE_OPTIONS: Array<{id: string; label: string; tip: string}> = [
+  {
+    id: 'atas_footprint',
+    label: 'ATAS Footprint & Delta',
+    tip: 'Zahrnie živý ATAS Order Flow: Stacked Imbalance, Absorpciu na okrajoch, CVD divergenciu a pomer nákupného/predajného tlaku.',
+  },
+  {
+    id: 'dom_walls',
+    label: 'DOM L2 Steny',
+    tip: 'Sleduje hĺbku objednávok (Level 2 DOM), rýchlosť ukladania/sťahovania stien (stacking/pulling) a top-5 bid/ask prevahu.',
+  },
+  {
+    id: 'live_vp_levels',
+    label: 'Live VAH/VAL/POC',
+    tip: 'Využije živý 18-riadkový Volume Profile (POC, Value Area High a Low) namiesto orientačného lokálneho profilu.',
+  },
+  {
+    id: 'structure_hh_hl',
+    label: 'HH/HL Štruktúra',
+    tip: 'Určuje trend podľa rastúcich vrcholov a dien (Higher High / Higher Low) pre nákup a Lower High / Lower Low pre predaj.',
+  },
+  {
+    id: 'poc_retest',
+    label: 'POC Retest',
+    tip: 'Hľadá návrat ceny k Point of Control (hladine s najvyšším zobchodovaným objemom) a odraz od nej.',
+  },
+  {
+    id: 'liquidity_sweep',
+    label: 'Liquidity Sweep',
+    tip: 'Čaká na vybratie likvidity (stop-hunt knotom nad/pod nedávne extrémy) a rýchly návrat ceny do pásma.',
+  },
+  {
+    id: 'fvg_reload',
+    label: 'FVG + Reload',
+    tip: 'Vyhľadáva Fair Value Gap (nerovnováhu po silnom impulze) kombinovaný s návratom do 50–85% Fibonacci zóny.',
+  },
+  {
+    id: 'vwap_pullback',
+    label: 'VWAP Pullback',
+    tip: 'Obchoduje návrat ceny k priemernej cene váženej objemom (VWAP) a pokračovanie v smere trendu.',
+  },
+  {
+    id: 'ema_momentum',
+    label: 'EMA Momentum',
+    tip: 'Sleduje zarovnanie a prekríženie rýchleho a pomalého EMA priemeru s potvrdením hybnosti.',
+  },
+  {
+    id: 'rsi_reversion',
+    label: 'RSI Extrémy',
+    tip: 'Hľadá prepredané/prekúpené extrémy RSI na zachytenie krátkodobých obratov alebo filtrovanie prepálených vstupov.',
+  },
+  {
+    id: 'bollinger',
+    label: 'Bollinger Bands',
+    tip: 'Spúšťa protitrendové vstupy po dotyku a odraze od horného/dolného Bollinger pásma.',
+  },
+  {
+    id: 'donchian_breakout',
+    label: 'Range Breakout',
+    tip: 'Vstupuje pri čistom prieraze lokálneho cenového maxima/minima za zvolený počet sviečok.',
+  },
+  {
+    id: 'hma_trend',
+    label: 'HMA Trend',
+    tip: 'Používa Hull Moving Average ako rýchly trendový filter s minimálnym oneskorením.',
+  },
+  {
+    id: 'adx_filter',
+    label: 'ADX Filter',
+    tip: 'Blokuje vstupy počas slabého bočného trhu (chop) pomocou sily trendu ADX(14).',
+  },
 ];
 
 const PROMPT_EXAMPLES: Array<{label: string; text: string}> = [
+  {
+    label: 'ATAS Footprint + DOM',
+    text: 'Sleduj živý ATAS Footprint (Stacked Imbalance, Absorpciu alebo CVD divergenciu) spolu s Volume Profile VAH/VAL/POC a DOM Level 2 stenami. Keď je nákupný ATAS tlak nad 58% pri odraze od VAL/POC a DOM neukazuje ask stenu proti nám, vstúp s 2.0R cieľom.',
+  },
   {
     label: 'HH/HL + POC Retest',
     text: 'Sleduj štruktúru trhu (Higher High a Higher Low pre Long, Lower High a Lower Low pre Short), pozri sa na Volume Profile POC, počkaj na retest POC úrovne a ak cena neprejde cez POC a odrazí sa, vstúp do smeru s 2.0R cieľom.',
@@ -96,6 +168,67 @@ const PROMPT_EXAMPLES: Array<{label: string; text: string}> = [
     text: 'Hľadaj obraty po prepálení: keď sa cena dotkne Bollinger Bands (20, 2.0) a RSI je pod 34 (pre Long) alebo nad 66 (pre Short) a sviečka sa otočí, vstupuj s cieľom 1.6R.',
   },
 ];
+
+const InfoTooltip: React.FC<{
+  text: string;
+  align?: 'left' | 'center' | 'right';
+}> = ({text, align = 'center'}) => {
+  const [open, setOpen] = useState(false);
+  const tooltipId = useId();
+  const posClass =
+    align === 'left'
+      ? 'left-0'
+      : align === 'right'
+      ? 'right-0'
+      : 'left-1/2 -translate-x-1/2';
+
+  return (
+    <span
+      className="relative inline-flex items-center align-middle shrink-0"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <button
+        type="button"
+        aria-label="Vysvetlenie nastavenia"
+        aria-describedby={open ? tooltipId : undefined}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') setOpen(false);
+        }}
+        className="inline-flex items-center justify-center rounded-full p-0.5 text-slate-400 hover:text-blue-500 focus:text-blue-500 focus:outline-none cursor-help transition-colors"
+      >
+        <HelpCircle className="w-3.5 h-3.5" />
+      </button>
+      {open && (
+        <span
+          id={tooltipId}
+          role="tooltip"
+          className={`pointer-events-none absolute bottom-full mb-1.5 z-50 w-60 sm:w-64 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-[11px] font-normal leading-relaxed text-slate-100 shadow-lg text-left ${posClass}`}
+        >
+          {text}
+        </span>
+      )}
+    </span>
+  );
+};
+
+const LabelWithTip: React.FC<{
+  label: string;
+  tip: string;
+  align?: 'left' | 'center' | 'right';
+  className?: string;
+}> = ({label, tip, align = 'left', className = 'text-[11px] text-slate-500 dark:text-slate-400 mb-1'}) => (
+  <div className={`flex items-center gap-1 ${className}`}>
+    <span>{label}</span>
+    <InfoTooltip text={tip} align={align} />
+  </div>
+);
 
 function loadSavedLibrary(): SavedCustomStrategy[] {
   try {
@@ -121,6 +254,8 @@ function loadSavedLibrary(): SavedCustomStrategy[] {
 export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
   xauInstrument,
   xauCandles,
+  xauRecentPrints = [],
+  pendingOrders = [],
   timeframeLabel = '15m',
   config,
   server247Enabled,
@@ -143,6 +278,7 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
     cooldownSeconds: config.cooldownSeconds,
     autoBreakEvenEnabled: config.autoBreakEvenEnabled,
     partialTpEnabled: config.partialTpEnabled,
+    useOrderFlowConfluence: config.useOrderFlowConfluence,
     useMtfConfluence: config.useMtfConfluence,
     useMacroConfluence: config.useMacroConfluence,
     useSessionSpreadGuard: config.useSessionSpreadGuard,
@@ -400,20 +536,70 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
     setDeployFeedback(`Uložené do knižnice: "${clean.name}"`);
   };
 
+  const xauOrderFlow = useMemo(() => {
+    if (!xauInstrument || xauCandles.length < 20) return null;
+    return analyzeOrderFlow(
+      xauInstrument,
+      xauCandles,
+      xauRecentPrints,
+      pendingOrders,
+      institutional,
+    );
+  }, [xauInstrument, xauCandles, xauRecentPrints, pendingOrders, institutional]);
+
+  const liveFlowContext = useMemo<CustomLiveFlowContext | null>(() => {
+    if (!xauOrderFlow && !institutional) return null;
+    return {
+      buyPressurePct: xauOrderFlow?.buyPressurePct,
+      sellPressurePct: xauOrderFlow?.sellPressurePct,
+      bookImbalancePct: xauOrderFlow?.bookImbalancePct,
+      stackedImbalance: xauOrderFlow?.stackedImbalance,
+      absorptionSignal: xauOrderFlow?.absorptionSignal,
+      cvdDivergence: xauOrderFlow?.cvdDivergence,
+      pocPrice: xauOrderFlow?.pocPrice,
+      vahPrice: xauOrderFlow?.vahPrice,
+      valPrice: xauOrderFlow?.valPrice,
+      l2Top5BidPct: institutional?.l2Top5BidPct,
+      l2FullBidPct: institutional?.l2FullBidPct,
+      l2MicroTiltDollars: institutional?.l2MicroTiltDollars,
+      l2WallVelocity: institutional?.l2WallVelocity,
+      paxgBuyPct: institutional?.paxgBuyPct,
+    };
+  }, [xauOrderFlow, institutional]);
+
   const liveDraftEval = useMemo(() => {
     if (xauCandles.length < 22) return null;
-    return evaluateCustomStrategy(xauCandles, draft);
-  }, [xauCandles, draft]);
+    return evaluateCustomStrategy(xauCandles, draft, liveFlowContext);
+  }, [xauCandles, draft, liveFlowContext]);
 
   const fullBotPreview = useMemo(() => {
     if (!xauInstrument || xauCandles.length < 22) return null;
-    return evaluateXauBotSignal(xauInstrument, xauCandles, buildTargetBotConfig(false), 15, [], [], {
-      mtfCandles,
-      macro,
-      institutional,
-      calendar,
-    });
-  }, [xauInstrument, xauCandles, draft, execDraft, mtfCandles, macro, institutional, calendar]);
+    return evaluateXauBotSignal(
+      xauInstrument,
+      xauCandles,
+      buildTargetBotConfig(false),
+      15,
+      xauRecentPrints,
+      pendingOrders,
+      {
+        mtfCandles,
+        macro,
+        institutional,
+        calendar,
+      },
+    );
+  }, [
+    xauInstrument,
+    xauCandles,
+    xauRecentPrints,
+    pendingOrders,
+    draft,
+    execDraft,
+    mtfCandles,
+    macro,
+    institutional,
+    calendar,
+  ]);
 
   const customBacktestRow = useMemo(
     () => backtestReport?.results.find((r) => r.strategy === 'CUSTOM_AI') ?? null,
@@ -497,7 +683,13 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 text-xs">
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">Primárny TF:</span>
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>Primárny TF</span>
+                  <InfoTooltip
+                    align="right"
+                    text="Hlavný grafový timeframe (5m skalping, 15m vnútrodenný, 1H/4H swing), na ktorý Gemini prispôsobí periódy indikátorov a ATAS filtre."
+                  />
+                </span>
                 <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]">
                   {BACKTEST_TIMEFRAMES.map((tf) => (
                     <button
@@ -518,39 +710,44 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Popis stratégie (čo sledovať, kedy vstúpiť, aký SL/TP použiť)
-              </label>
+              <LabelWithTip
+                label="Popis stratégie (čo sledovať, kedy vstúpiť, aký SL/TP použiť)"
+                tip="Vlastnými slovami popíš logiku vstupu, trendu, ATAS/order-flow potvrdenia a pomer rizika k zisku (napr. 2.0R). Gemini to preloží do konkrétnych pravidiel nižšie."
+              />
               <textarea
                 rows={3}
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
-                placeholder="Napr.: Sleduj trend cez HMA(55) a ADX >= 16. Keď cena vyberie likviditu pod predchádzajúce minimum iba knotom bez close prierazu a odrazí sa späť, otvor Long s 2.0R a ATR stop-lossom..."
+                placeholder="Napr.: Sleduj trend cez HMA(55) a ADX >= 16. Keď cena vyberie likviditu pod predchádzajúce minimum iba knotom bez close prierazu a potvrdí to ATAS nákupná absorpcia, otvor Long s 2.0R a ATR stop-lossom..."
                 className="w-full rounded-lg border border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
               />
             </div>
 
             {/* Focus Modules & Prompt Starters */}
             <div className="space-y-2">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                Čo má bot preferenčne sledovať (voliteľné zameranie pre AI):
-              </div>
+              <LabelWithTip
+                label="Čo má bot preferenčne sledovať (voliteľné zameranie pre AI):"
+                tip="Vyber moduly, na ktoré sa má AI zamerať pri návrhu parametrov. Podrž myšou alebo klikni na ikonu ? pri každom module pre detail."
+                className="text-[11px] text-slate-500 dark:text-slate-400"
+              />
               <div className="flex flex-wrap gap-1.5">
                 {FOCUS_MODULE_OPTIONS.map((m) => {
                   const selected = focusModules.includes(m.id);
                   return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => toggleFocusModule(m.id)}
-                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
-                        selected
-                          ? 'border-blue-500/50 bg-blue-500/12 text-blue-700 dark:text-blue-300'
-                          : 'border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
+                    <div key={m.id} className="inline-flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleFocusModule(m.id)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                          selected
+                            ? 'border-blue-500/50 bg-blue-500/12 text-blue-700 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                      <InfoTooltip text={m.tip} />
+                    </div>
                   );
                 })}
               </div>
@@ -558,7 +755,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">Príklady:</span>
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>Príklady</span>
+                  <InfoTooltip text="Kliknutím na príklad sa textové pole predvyplní overeným zadaním, ktoré si potom môžeš upraviť pred generovaním cez AI." />
+                </span>
                 {PROMPT_EXAMPLES.map((ex) => (
                   <button
                     key={ex.label}
@@ -686,9 +886,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
             {/* Name & Description */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  Názov stratégie
-                </label>
+                <LabelWithTip
+                  label="Názov stratégie"
+                  tip="Vlastný názov, pod ktorým sa stratégia zobrazí v knižnici, backteste, grafoch aj logoch server bota."
+                />
                 <input
                   type="text"
                   maxLength={80}
@@ -699,9 +900,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  Povolený smer obchodov
-                </label>
+                <LabelWithTip
+                  label="Povolený smer obchodov"
+                  tip="BOTH otvára Long aj Short podľa pravidiel. LONG_ONLY povoľuje iba nákupy (užitočné pri silnom rastovom makro trende zlata), SHORT_ONLY iba predaje."
+                />
                 <select
                   value={draft.direction}
                   onChange={(e) =>
@@ -715,9 +917,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </select>
               </div>
               <div className="sm:col-span-2">
-                <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  Poznámka / Popis pravidiel
-                </label>
+                <LabelWithTip
+                  label="Poznámka / Popis pravidiel"
+                  tip="Ľubovoľný popis pre tvoju evidenciu, ako stratégia funguje a na akom timeframe ju preferuješ."
+                />
                 <input
                   type="text"
                   maxLength={400}
@@ -731,14 +934,16 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
 
             {/* Trend & Regime Filters */}
             <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#1E2636]">
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                Podľa čoho určuje smer a kvalitu trhu (Trend &amp; Regime Filter)
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                <span>Podľa čoho určuje smer a kvalitu trhu (Trend &amp; Regime Filter)</span>
+                <InfoTooltip text="Tieto filtre rozhodujú, či má trh jasný smer a zdravú volatilitu ešte predtým, než sa vôbec vyhodnotí vstupný signál." />
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
                 <div className="col-span-2">
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    Trend Filter
-                  </label>
+                  <LabelWithTip
+                    label="Trend Filter"
+                    tip="HMA_SLOPE: sklon rýchleho HMA. STRUCTURE_HH_HL: swingová štruktúra HH/HL vs LH/LL. EMA_CROSS: poloha EMA Fast/Slow. PRICE_VS_VWAP: cena nad/pod VWAP. NONE: obchoduje oba smery bez smerového filtra."
+                  />
                   <select
                     value={draft.trendMode}
                     onChange={(e) =>
@@ -755,9 +960,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    HMA Perióda
-                  </label>
+                  <LabelWithTip
+                    label="HMA Perióda"
+                    tip="Počet sviečok pre Hull Moving Average (14–120). Nižšie číslo (21–35) reaguje rýchlejšie, 55–89 drží hladký hlavný trend."
+                  />
                   <input
                     type="number"
                     min={14}
@@ -769,9 +975,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    ADX Min (0=Off)
-                  </label>
+                  <LabelWithTip
+                    label="ADX Min (0=Off)"
+                    tip="Minimálna sila trendu ADX(14). Odporúčané 12–18 na odfiltrovanie bočného pohybu (chop). 0 filter vypne (vhodné pre Bollinger/RSI obraty)."
+                  />
                   <input
                     type="number"
                     min={0}
@@ -783,9 +990,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    Anti-Spike ATR (0=Off)
-                  </label>
+                  <LabelWithTip
+                    label="Anti-Spike ATR"
+                    tip="Maximálny rozsah sviečky ako násobok ATR(14). Ak sviečka presiahne limit (napr. 1.8× ATR pri správe), vstup sa zablokuje aby si nenakupoval do vrcholu/dna. 0 = vypnuté."
+                  />
                   <input
                     type="number"
                     min={0}
@@ -797,7 +1005,7 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   />
                 </div>
 
-                <div className="flex items-end">
+                <div className="flex items-end gap-1">
                   <button
                     type="button"
                     onClick={() => updateDraft({requireDiAlign: !draft.requireDiAlign})}
@@ -811,6 +1019,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       +DI / -DI: {draft.requireDiAlign ? 'ON' : 'OFF'}
                     </div>
                   </button>
+                  <InfoTooltip
+                    align="right"
+                    text="Vyžaduje potvrdenie smeru z indikátora DMI: +DI > -DI pre Long a -DI > +DI pre Short. Chráni pred obchodmi proti okamžitému tlaku kupcov/predajcov."
+                  />
                 </div>
               </div>
             </div>
@@ -818,22 +1030,29 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
             {/* Entry Trigger Modules */}
             <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#1E2636]">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Vstupné spúšťače (čo presne spúšťa obchod)
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <span>Vstupné spúšťače (čo presne spúšťa obchod)</span>
+                  <InfoTooltip text="Aktivuj jeden alebo viac vstupných signálov (OR logika: stačí keď sa spustí ktorýkoľvek zapnutý modul v smere trend filtra). Viac zapnutých modulov zvyšuje confluenciu aj frekvenciu." />
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateDraft({requireCandleReclaim: !draft.requireCandleReclaim})
-                  }
-                  className={`px-2.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer ${
-                    draft.requireCandleReclaim
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-slate-200 dark:border-[#242E42] text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  Potvrdenie reclaim sviečkou: {draft.requireCandleReclaim ? 'ON' : 'OFF'}
-                </button>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDraft({requireCandleReclaim: !draft.requireCandleReclaim})
+                    }
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer ${
+                      draft.requireCandleReclaim
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-[#242E42] text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    Potvrdenie reclaim sviečkou: {draft.requireCandleReclaim ? 'ON' : 'OFF'}
+                  </button>
+                  <InfoTooltip
+                    align="right"
+                    text="Vyžaduje potvrdenie uzatvorením sviečky: pre Long musí posledná sviečka uzavrieť býčie (alebo prelomiť high predošlej sviečky), pre Short medvedie. Znižuje falošné signály."
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
@@ -845,9 +1064,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119]'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      Liquidity Sweep (Stop-Hunt)
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                      <span>Liquidity Sweep (Stop-Hunt)</span>
+                      <InfoTooltip text="Deteguje vybratie stop-lossov pod predchádzajúce minimá alebo nad maximá s následným odmietnutím (CLS/SMC model)." />
                     </span>
                     <button
                       type="button"
@@ -864,7 +1084,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   {draft.useLiquiditySweep && (
                     <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                       <div>
-                        <label className="text-slate-500 block">Lookback</label>
+                        <LabelWithTip
+                          label="Lookback"
+                          tip="Počet predchádzajúcich sviečok (5–35), z ktorých sa počíta swingové minimum/maximum na vybratie likvidity."
+                          className="text-slate-500 mb-0.5"
+                        />
                         <input
                           type="number"
                           min={5}
@@ -876,36 +1100,45 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                           className="w-full rounded border border-slate-200 dark:border-[#242E42] bg-white dark:bg-[#121721] px-1.5 py-1 font-mono"
                         />
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft({
-                            sweepRequireNoCloseBreak: !draft.sweepRequireNoCloseBreak,
-                          })
-                        }
-                        className={`rounded border px-1.5 py-1 text-center cursor-pointer ${
-                          draft.sweepRequireNoCloseBreak
-                            ? 'border-blue-500/40 text-blue-600 dark:text-blue-400'
-                            : 'border-slate-200 dark:border-[#242E42] text-slate-500'
-                        }`}
-                      >
-                        Iba Knot: {draft.sweepRequireNoCloseBreak ? 'Áno' : 'Nie'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft({
-                            sweepRequireDiscountPremium: !draft.sweepRequireDiscountPremium,
-                          })
-                        }
-                        className={`rounded border px-1.5 py-1 text-center cursor-pointer ${
-                          draft.sweepRequireDiscountPremium
-                            ? 'border-blue-500/40 text-blue-600 dark:text-blue-400'
-                            : 'border-slate-200 dark:border-[#242E42] text-slate-500'
-                        }`}
-                      >
-                        Disc/Prem: {draft.sweepRequireDiscountPremium ? 'Áno' : 'Nie'}
-                      </button>
+                      <div className="flex items-end gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateDraft({
+                              sweepRequireNoCloseBreak: !draft.sweepRequireNoCloseBreak,
+                            })
+                          }
+                          className={`w-full rounded border px-1.5 py-1 text-center cursor-pointer ${
+                            draft.sweepRequireNoCloseBreak
+                              ? 'border-blue-500/40 text-blue-600 dark:text-blue-400'
+                              : 'border-slate-200 dark:border-[#242E42] text-slate-500'
+                          }`}
+                        >
+                          Iba Knot: {draft.sweepRequireNoCloseBreak ? 'Áno' : 'Nie'}
+                        </button>
+                        <InfoTooltip text="Ak je Áno, predchádzajúca sviečka smie úroveň vybrať iba knotom (wick) — ak pod ňou uzavrela telom, signál je neplatný." />
+                      </div>
+                      <div className="flex items-end gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateDraft({
+                              sweepRequireDiscountPremium: !draft.sweepRequireDiscountPremium,
+                            })
+                          }
+                          className={`w-full rounded border px-1.5 py-1 text-center cursor-pointer ${
+                            draft.sweepRequireDiscountPremium
+                              ? 'border-blue-500/40 text-blue-600 dark:text-blue-400'
+                              : 'border-slate-200 dark:border-[#242E42] text-slate-500'
+                          }`}
+                        >
+                          Disc/Prem: {draft.sweepRequireDiscountPremium ? 'Áno' : 'Nie'}
+                        </button>
+                        <InfoTooltip
+                          align="right"
+                          text="Long povolí iba v dolnej polovici (Discount) a Short iba v hornej polovici (Premium) aktuálneho rozpätia."
+                        />
+                      </div>
                     </div>
                   )}
                 </div>
@@ -918,9 +1151,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119]'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      FVG + Fib Reload Zóna
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                      <span>FVG + Fib Reload Zóna</span>
+                      <InfoTooltip text="Hľadá silný impulz s nevyplnenou Fair Value Gap medzerou a následnú korekciu do hlbokej Fibonacci reload zóny pred pokračovaním trendu." />
                     </span>
                     <button
                       type="button"
@@ -937,7 +1171,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   {draft.useFvgReload && (
                     <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                       <div>
-                        <label className="text-slate-500 block">Leg Bars</label>
+                        <LabelWithTip
+                          label="Leg Bars"
+                          tip="Počet sviečok (8–40), v ktorých sa hľadá nedávna impulzná vlna s FVG."
+                          className="text-slate-500 mb-0.5"
+                        />
                         <input
                           type="number"
                           min={8}
@@ -950,7 +1188,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="text-slate-500 block">Min %</label>
+                        <LabelWithTip
+                          label="Min %"
+                          tip="Minimálna hĺbka Fibonacci korekcie impulzu v % (napr. 50 = od 50% retracementu)."
+                          className="text-slate-500 mb-0.5"
+                        />
                         <input
                           type="number"
                           min={25}
@@ -963,7 +1205,12 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="text-slate-500 block">Max %</label>
+                        <LabelWithTip
+                          label="Max %"
+                          tip="Maximálna hĺbka korekcie v % (napr. 85 = hlbší návrat už neguje impulz)."
+                          align="right"
+                          className="text-slate-500 mb-0.5"
+                        />
                         <input
                           type="number"
                           min={40}
@@ -988,8 +1235,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   }`}
                 >
                   <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      VWAP Pullback &amp; Odraz
+                    <div className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                      <span>VWAP Pullback &amp; Odraz</span>
+                      <InfoTooltip text="Sleduje dotyk alebo krátky prechod knotom cez 30-sviečkový objemový priemer (VWAP) a uzavretie späť nad/pod ním v smere trendu." />
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
                       Vstup pri dotyku a uzavretí späť od rolling VWAP
@@ -1017,8 +1265,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      EMA Momentum / Cross
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                      <span>EMA Momentum / Cross</span>
+                      <InfoTooltip text="Vstupuje po čerstvom prekrížení rýchlej a pomalej EMA alebo po pullbacku k rýchlej EMA počas aktívnej EMA separácie." />
                     </span>
                     <button
                       type="button"
@@ -1034,7 +1283,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                     <div>
-                      <label className="text-slate-500 block">EMA Fast</label>
+                      <LabelWithTip
+                        label="EMA Fast"
+                        tip="Rýchly exponenciálny priemer (napr. 9) používaný pre krátkodobé momentum aj ako EMA Trend filter."
+                        className="text-slate-500 mb-0.5"
+                      />
                       <input
                         type="number"
                         min={3}
@@ -1045,7 +1298,12 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-slate-500 block">EMA Slow</label>
+                      <LabelWithTip
+                        label="EMA Slow"
+                        tip="Pomalý exponenciálny priemer (napr. 21). Ak EMA Fast > EMA Slow, momentum preferuje Long."
+                        align="right"
+                        className="text-slate-500 mb-0.5"
+                      />
                       <input
                         type="number"
                         min={8}
@@ -1067,8 +1325,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      RSI Extrémy &amp; Stropy
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                      <span>RSI Extrémy &amp; Stropy</span>
+                      <InfoTooltip text="Ak je modul ON, spúšťa obratové vstupy z Oversold/Overbought pásma. Hodnoty Buy Max a Sell Min navyše vždy chránia pred vstupom na vrchole/dne." />
                     </span>
                     <button
                       type="button"
@@ -1084,7 +1343,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   </div>
                   <div className="grid grid-cols-4 gap-1.5 text-[11px]">
                     <div>
-                      <label className="text-slate-500 block">Oversold</label>
+                      <LabelWithTip
+                        label="Oversold"
+                        tip="Hranica prepredanosti RSI(14) pre Long obrat (typicky 30–35)."
+                        className="text-slate-500 mb-0.5"
+                      />
                       <input
                         type="number"
                         min={15}
@@ -1095,7 +1358,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-slate-500 block">Overbght</label>
+                      <LabelWithTip
+                        label="Overbght"
+                        tip="Hranica prekúpenosti RSI(14) pre Short obrat (typicky 65–72)."
+                        className="text-slate-500 mb-0.5"
+                      />
                       <input
                         type="number"
                         min={55}
@@ -1106,7 +1373,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-slate-500 block">Buy Max</label>
+                      <LabelWithTip
+                        label="Buy Max"
+                        tip="Bezpečnostný strop: nikdy neotváraj Long, ak je RSI nad touto hodnotou (ochrana proti nákupu vrcholu)."
+                        className="text-slate-500 mb-0.5"
+                      />
                       <input
                         type="number"
                         min={50}
@@ -1117,7 +1388,12 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-slate-500 block">Sell Min</label>
+                      <LabelWithTip
+                        label="Sell Min"
+                        tip="Bezpečnostné dno: nikdy neotváraj Short, ak je RSI pod touto hodnotou (ochrana proti predaju dna)."
+                        align="right"
+                        className="text-slate-500 mb-0.5"
+                      />
                       <input
                         type="number"
                         min={5}
@@ -1130,7 +1406,7 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   </div>
                 </div>
 
-                {/* 6. Bollinger + Donchian */}
+                {/* 6. Bollinger + Donchian + Volume Profile POC */}
                 <div className="space-y-2">
                   <div
                     className={`rounded-lg border p-2.5 space-y-1.5 ${
@@ -1140,8 +1416,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        Bollinger Reversion
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                        <span>Bollinger Reversion</span>
+                        <InfoTooltip text="Mean-reversion vstup: cena vybočí za spodné/horné Bollingerovo pásmo a následne sa vráti späť dovnútra pásma." />
                       </span>
                       <button
                         type="button"
@@ -1160,7 +1437,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     {draft.useBollingerReversion && (
                       <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                         <div>
-                          <label className="text-slate-500 block">BB Perióda</label>
+                          <LabelWithTip
+                            label="BB Perióda"
+                            tip="Počet sviečok stredného SMA pásma (štandard 20)."
+                            className="text-slate-500 mb-0.5"
+                          />
                           <input
                             type="number"
                             min={10}
@@ -1171,7 +1452,12 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                           />
                         </div>
                         <div>
-                          <label className="text-slate-500 block">StdDev</label>
+                          <LabelWithTip
+                            label="StdDev"
+                            tip="Násobok smerodajnej odchýlky pre šírku pásiem (2.0 = štandard, 2.2–2.5 = prísnejšie extrémy)."
+                            align="right"
+                            className="text-slate-500 mb-0.5"
+                          />
                           <input
                             type="number"
                             min={1.2}
@@ -1194,8 +1480,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        Donchian Range Breakout
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                        <span>Donchian Range Breakout</span>
+                        <InfoTooltip text="Breakout modul: vstupuje, keď sviečka uzavrie nad najvyšším high alebo pod najnižším low za posledných N sviečok." />
                       </span>
                       <button
                         type="button"
@@ -1213,7 +1500,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     </div>
                     {draft.useDonchianBreakout && (
                       <div className="text-[11px]">
-                        <label className="text-slate-500 block">Breakout Bars</label>
+                        <LabelWithTip
+                          label="Breakout Bars"
+                          tip="Dĺžka rozpätia (5–45 sviečok), ktorého high/low musí cena uzavretím preraziť."
+                          className="text-slate-500 mb-0.5"
+                        />
                         <input
                           type="number"
                           min={5}
@@ -1237,8 +1528,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        Volume Profile POC Retest
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                        <span>Volume Profile POC Retest</span>
+                        <InfoTooltip text="Nájde cenovú úroveň s najväčším zobchodovaným objemom (POC) a pri jej reteste + odraze otvorí pozíciu v smere trendu." />
                       </span>
                       <button
                         type="button"
@@ -1253,16 +1545,22 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       </button>
                     </div>
                     {draft.usePocRetest && (
-                      <div className="text-[11px]">
-                        <label className="text-slate-500 block">POC Profil Lookback (sviečky)</label>
-                        <input
-                          type="number"
-                          min={16}
-                          max={120}
-                          value={draft.pocLookback}
-                          onChange={(e) => updateDraft({pocLookback: Number(e.target.value)})}
-                          className="w-full rounded border border-slate-200 dark:border-[#242E42] bg-white dark:bg-[#121721] px-1.5 py-1 font-mono"
-                        />
+                      <div className="space-y-1.5 text-[11px]">
+                        <div>
+                          <LabelWithTip
+                            label="POC Profil Lookback (sviečky)"
+                            tip="Z koľkých posledných sviečok sa vypočíta objemový profil na určenie POC hladiny (napr. 48)."
+                            className="text-slate-500 mb-0.5"
+                          />
+                          <input
+                            type="number"
+                            min={16}
+                            max={120}
+                            value={draft.pocLookback}
+                            onChange={(e) => updateDraft({pocLookback: Number(e.target.value)})}
+                            className="w-full rounded border border-slate-200 dark:border-[#242E42] bg-white dark:bg-[#121721] px-1.5 py-1 font-mono"
+                          />
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1270,17 +1568,167 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
               </div>
             </div>
 
-            {/* Stop-Loss, Take-Profit & Production Execution */}
+            {/* 8. ATAS Footprint, Order Flow & DOM L2 Integration */}
             <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#1E2636]">
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                Risk Manažment &amp; Produkčné Parametre (SL / TP / Lot / Guardy)
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <Activity className="w-3.5 h-3.5 text-cyan-500" />
+                  <span>ATAS Footprint, Order Flow &amp; Živé L2 Dáta</span>
+                  <InfoTooltip text="Integruje živý ATAS Footprint (Stacked Imbalance, Absorpcia, CVD divergencia, agresívny Buy/Sell tlak), Level 2 DOM steny a live VAH/VAL/POC hladiny priamo do vyhodnotenia stratégie. Pri backteste na historických sviečkach automaticky použije OHLCV Footprint/Delta proxy." />
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                {/* ATAS Footprint Toggle & Mode */}
+                <div
+                  className={`rounded-lg border p-2.5 space-y-2 sm:col-span-2 ${
+                    draft.useAtasFlow
+                      ? 'border-cyan-500/40 bg-cyan-500/6'
+                      : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                      <span>ATAS Footprint / Order Flow</span>
+                      <InfoTooltip text="Sleduje Stacked Imbalance (3+ nerovnováhy v smere), Absorpciu na vrchole/dne, CVD divergenciu a reálny nákupný/predajný tlak z pásky a PAXG." />
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => updateDraft({useAtasFlow: !draft.useAtasFlow})}
+                      className={`px-2 py-0.5 text-[11px] font-mono rounded cursor-pointer ${
+                        draft.useAtasFlow
+                          ? 'bg-cyan-600 text-white'
+                          : 'bg-slate-200 dark:bg-[#1E2636] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {draft.useAtasFlow ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div>
+                      <LabelWithTip
+                        label="ATAS Režim"
+                        tip="CONFLUENCE: potvrdzuje a pridáva confidence (protichodný stack zníži skóre). STRICT: zablokuje každý vstup bez podpory ATAS toku. TRIGGER: dokáže samostatne spustiť obchod pri Stacked Imbalance / Absorpcii / CVD."
+                        className="text-slate-500 mb-0.5"
+                      />
+                      <select
+                        value={draft.atasMode}
+                        onChange={(e) =>
+                          updateDraft({atasMode: e.target.value as CustomStrategyAtasMode})
+                        }
+                        className="w-full rounded border border-slate-200 dark:border-[#242E42] bg-white dark:bg-[#121721] px-2 py-1 text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="CONFLUENCE">CONFLUENCE (Podpora &amp; Skóre)</option>
+                        <option value="STRICT">STRICT (Tvrdý ATAS Filter)</option>
+                        <option value="TRIGGER">TRIGGER (ATAS Spúšťač vstupu)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <LabelWithTip
+                        label="Min ATAS Tlak (%)"
+                        tip="Minimálny podiel agresívnych nákupcov pre Long (alebo predajcov pre Short = 100 − X), aby ATAS považoval tok objednávok za smerovo potvrdený (50–80%)."
+                        align="right"
+                        className="text-slate-500 mb-0.5"
+                      />
+                      <input
+                        type="number"
+                        min={50}
+                        max={80}
+                        value={draft.atasMinPressurePct}
+                        onChange={(e) =>
+                          updateDraft({atasMinPressurePct: Number(e.target.value)})
+                        }
+                        className="w-full rounded border border-slate-200 dark:border-[#242E42] bg-white dark:bg-[#121721] px-2 py-1 font-mono tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* DOM Walls + Live VAH/VAL/POC */}
+                <div className="space-y-2">
+                  <div
+                    className={`rounded-lg border p-2.5 flex items-center justify-between gap-2 ${
+                      draft.useDomWalls
+                        ? 'border-cyan-500/40 bg-cyan-500/6'
+                        : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                        <span>DOM L2 Steny</span>
+                        <InfoTooltip
+                          align="right"
+                          text="Blokuje Long ak v Level 2 DOM aktívne pribúdajú Ask steny (STACKING_ASKS) alebo dominujú predajcovia v top 5 úrovniach; pre Short naopak STACKING_BIDS. Pri podpore pridá +5% confidence."
+                        />
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Hĺbka L2 knihy &amp; wall velocity
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => updateDraft({useDomWalls: !draft.useDomWalls})}
+                      className={`px-2 py-0.5 text-[11px] font-mono rounded cursor-pointer shrink-0 ${
+                        draft.useDomWalls
+                          ? 'bg-cyan-600 text-white'
+                          : 'bg-slate-200 dark:bg-[#1E2636] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {draft.useDomWalls ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div
+                    className={`rounded-lg border p-2.5 flex items-center justify-between gap-2 ${
+                      draft.useLivePocVaLevels
+                        ? 'border-cyan-500/40 bg-cyan-500/6'
+                        : 'border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                        <span>Live VAH / VAL / POC</span>
+                        <InfoTooltip
+                          align="right"
+                          text="Povoľuje retesty a odrazy od živých 70% Value Area hraníc (VAL pre Long odraz, VAH pre Short odraz) a živého POC z Volume Profile."
+                        />
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        70% Value Area odrazy &amp; POC
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateDraft({useLivePocVaLevels: !draft.useLivePocVaLevels})
+                      }
+                      className={`px-2 py-0.5 text-[11px] font-mono rounded cursor-pointer shrink-0 ${
+                        draft.useLivePocVaLevels
+                          ? 'bg-cyan-600 text-white'
+                          : 'bg-slate-200 dark:bg-[#1E2636] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {draft.useLivePocVaLevels ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Stop-Loss, Take-Profit & Production Execution */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#1E2636]">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                <span>Risk Manažment &amp; Produkčné Parametre (SL / TP / Lot / Guardy)</span>
+                <InfoTooltip text="Nastavenie veľkosti stop-lossu, take-profit cieľa, pozície a produkčných poistiek, ktoré chránia kapitál pri živom obchodovaní." />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    SL Režim
-                  </label>
+                  <LabelWithTip
+                    label="SL Režim"
+                    tip="ATR Dynamický prispôsobuje Stop-Loss aktuálnej volatilite zlata (odporúčané). Fixný SL používa vždy konštantnú vzdialenosť v $/oz."
+                  />
                   <select
                     value={draft.slMode}
                     onChange={(e) =>
@@ -1296,9 +1744,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 {draft.slMode === 'ATR' ? (
                   <>
                     <div>
-                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                        ATR Násobok
-                      </label>
+                      <LabelWithTip
+                        label="ATR Násobok"
+                        tip="Stop-Loss = ATR(14) × násobok. Hodnoty 1.3–1.8 dávajú priestor na šum pri zachovaní dobrého R:R."
+                      />
                       <input
                         type="number"
                         min={0.6}
@@ -1310,9 +1759,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                        Min SL ($)
-                      </label>
+                      <LabelWithTip
+                        label="Min SL ($)"
+                        tip="Minimálna prípustná vzdialenosť Stop-Lossu v $/oz pri tichom trhu (chráni pred predčasným vyhodením spreadom)."
+                      />
                       <input
                         type="number"
                         min={2}
@@ -1324,9 +1774,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                        Max SL ($)
-                      </label>
+                      <LabelWithTip
+                        label="Max SL ($)"
+                        tip="Maximálny strop Stop-Lossu v $/oz počas vysokej volatility, aby jediný obchod neriskoval priveľa."
+                      />
                       <input
                         type="number"
                         min={4}
@@ -1340,9 +1791,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   </>
                 ) : (
                   <div>
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                      Fixný SL ($/oz)
-                    </label>
+                    <LabelWithTip
+                      label="Fixný SL ($/oz)"
+                      tip="Pevná vzdialenosť Stop-Lossu v dolároch na uncu (napr. $10 pri 0.1 lotu znamená riziko ~$100)."
+                    />
                     <input
                       type="number"
                       min={2}
@@ -1356,9 +1808,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 )}
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    R:R Pomer (TP / SL)
-                  </label>
+                  <LabelWithTip
+                    label="R:R Pomer (TP / SL)"
+                    tip="Cieľový pomer zisku k riziku. Pri R:R 2.0 je Take-Profit dvojnásobkom Stop-Lossu (stačí ~35% win-rate na zisk)."
+                  />
                   <input
                     type="number"
                     min={0.8}
@@ -1371,9 +1824,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    Lot Size (XAU)
-                  </label>
+                  <LabelWithTip
+                    label="Lot Size (XAU)"
+                    tip="Veľkosť obchodu v lotoch (1.0 lot = 100 oz zlata, 0.10 lot = 10 oz čiže $10 na pohyb o $1)."
+                  />
                   <input
                     type="number"
                     min={0.01}
@@ -1391,9 +1845,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    Min Confidence (%)
-                  </label>
+                  <LabelWithTip
+                    label="Min Confidence (%)"
+                    tip="Minimálne skóre kvality signálu (30–95%), ktoré musí stratégia vrátane ATAS/MTF/Macro potvrdení dosiahnuť na otvorenie obchodu."
+                  />
                   <input
                     type="number"
                     min={30}
@@ -1411,9 +1866,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                    Max Pozícií
-                  </label>
+                  <LabelWithTip
+                    label="Max Pozícií"
+                    tip="Maximálny počet súčasne otvorených obchodov týmto botom v jeden moment."
+                  />
                   <input
                     type="number"
                     min={1}
@@ -1431,37 +1887,93 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     className="w-full rounded-lg border border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] px-2.5 py-1.5 font-mono"
                   />
                 </div>
+
+                <div>
+                  <LabelWithTip
+                    label="Cooldown (s)"
+                    tip="Minimálna pauza v sekundách po vstupe do obchodu, kým bot smie otvoriť ďalšiu pozíciu (bráni zdvojeniu signálu)."
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={3600}
+                    step={30}
+                    value={execDraft.cooldownSeconds}
+                    onChange={(e) =>
+                      setExecDraft((p) => ({
+                        ...p,
+                        cooldownSeconds: Math.max(0, Math.min(3600, Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] px-2.5 py-1.5 font-mono"
+                  />
+                </div>
               </div>
 
               {/* Execution & Confluence Guards */}
-              <div className="flex flex-wrap gap-1.5 pt-1 text-[11px]">
+              <div className="flex flex-wrap gap-2 pt-1 text-[11px]">
                 {(
                   [
-                    {key: 'autoBreakEvenEnabled', label: 'Auto Break-Even'},
-                    {key: 'partialTpEnabled', label: 'Partial TP (50%)'},
-                    {key: 'useMtfConfluence', label: 'MTF 15m/1H Filter'},
-                    {key: 'useMacroConfluence', label: 'DXY / Macro Filter'},
-                    {key: 'useSessionSpreadGuard', label: 'Spread Guard'},
-                    {key: 'useNewsGuard', label: 'News Guard'},
-                    {key: 'useKillzonesOnly', label: 'Killzones Only'},
+                    {
+                      key: 'autoBreakEvenEnabled',
+                      label: 'Auto Break-Even',
+                      tip: 'Automaticky posunie Stop-Loss na vstupnú cenu (plus krytie poplatku), keď zisk dosiahne +1.0R.',
+                    },
+                    {
+                      key: 'partialTpEnabled',
+                      label: 'Partial TP (50%)',
+                      tip: 'Vyberie 50% zisku na +1.0R a zvyšok pozície nechá bežať až po hlavný Take-Profit.',
+                    },
+                    {
+                      key: 'useOrderFlowConfluence',
+                      label: 'ATAS Order Flow Gate',
+                      tip: 'Globálny produkčný filter bota: kontroluje zhodu so živým ATAS Order Flow (absorpcia, stacked imbalance, nákupný/predajný tlak).',
+                    },
+                    {
+                      key: 'useMtfConfluence',
+                      label: 'MTF 15m/1H Filter',
+                      tip: 'Overí zhodu smeru na vyšších timeframe (15m a 1H EMA9/21 + RSI), aby stratégia nešla proti hlavnému prúdu.',
+                    },
+                    {
+                      key: 'useMacroConfluence',
+                      label: 'DXY / Macro Filter',
+                      tip: 'Kontroluje dolárový index (DXY), výnos US10Y dlhopisov a COMEX GC Futures basis voči spotovému zlatu.',
+                    },
+                    {
+                      key: 'useSessionSpreadGuard',
+                      label: 'Spread Guard',
+                      tip: 'Pozastaví vstupy pri extrémne roztiahnutom spreade (napr. pri rolovaní o polnoci alebo nízkej likvidite).',
+                    },
+                    {
+                      key: 'useNewsGuard',
+                      label: 'News Guard',
+                      tip: 'Automaticky blokuje nové vstupy pred a počas high-impact USD makrospráv (CPI, NFP, FOMC).',
+                    },
+                    {
+                      key: 'useKillzonesOnly',
+                      label: 'Killzones Only',
+                      tip: 'Obchoduje iba počas najlikvidnejších hodín Londýnskej a Newyorskej seansy (07:00–11:30 a 13:30–17:00 UTC).',
+                    },
                   ] as const
                 ).map((item) => {
                   const active = Boolean(execDraft[item.key]);
                   return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() =>
-                        setExecDraft((p) => ({...p, [item.key]: !p[item.key]}))
-                      }
-                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer transition-colors ${
-                        active
-                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {item.label}: {active ? 'ON' : 'OFF'}
-                    </button>
+                    <div key={item.key} className="inline-flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExecDraft((p) => ({...p, [item.key]: !p[item.key]}))
+                        }
+                        className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer transition-colors ${
+                          active
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-slate-200 dark:border-[#242E42] bg-slate-50 dark:bg-[#0D1119] text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {item.label}: {active ? 'ON' : 'OFF'}
+                      </button>
+                      <InfoTooltip text={item.tip} />
+                    </div>
                   );
                 })}
               </div>
@@ -1583,8 +2095,9 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
             {/* Live Signal Preview Box */}
             <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-3 space-y-2 text-xs">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Aktuálne vyhodnotenie ({timeframeLabel} sviečky):
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>Aktuálne vyhodnotenie ({timeframeLabel} sviečky):</span>
+                  <InfoTooltip text="Okamžitý živý náhľad signálu tvojej stratégie vrátane všetkých zapnutých ATAS, DOM, MTF a Macro guardov." />
                 </span>
                 <span
                   className={`font-mono font-bold ${
@@ -1621,33 +2134,42 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
 
             {/* Action Buttons */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={deploying}
-                onClick={() => void handleApplyToCurrentBot()}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-lg border border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 disabled:opacity-45 cursor-pointer"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>
-                  {isCustomActiveInProd
-                    ? 'Aktualizovať v produkcii'
-                    : 'Použiť ako stratégiu bota'}
-                </span>
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={deploying}
+                  onClick={() => void handleApplyToCurrentBot()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-lg border border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 disabled:opacity-45 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {isCustomActiveInProd
+                      ? 'Aktualizovať v produkcii'
+                      : 'Použiť ako stratégiu bota'}
+                  </span>
+                </button>
+                <InfoTooltip text="Uloží tvoju stratégiu a risk parametre do konfigurácie bota (bez zmeny stavu zapnutia/vypnutia 24/7 bota)." />
+              </div>
 
-              <button
-                type="button"
-                disabled={deploying || !isOnline}
-                onClick={() => void handleDeployAndStart247()}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-45 cursor-pointer"
-              >
-                {deploying ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Rocket className="w-3.5 h-3.5" />
-                )}
-                <span>Nasadiť &amp; Spustiť 24/7 Bota</span>
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={deploying || !isOnline}
+                  onClick={() => void handleDeployAndStart247()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-45 cursor-pointer"
+                >
+                  {deploying ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Rocket className="w-3.5 h-3.5" />
+                  )}
+                  <span>Nasadiť &amp; Spustiť 24/7 Bota</span>
+                </button>
+                <InfoTooltip
+                  align="right"
+                  text="Okamžite nasadí túto stratégiu na 24/7 server bota a zapne automatické vyhodnocovanie a vykonávanie obchodov."
+                />
+              </div>
             </div>
 
             {deployFeedback && (
@@ -1657,54 +2179,72 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
             )}
           </section>
 
-          {/* Card 2: Dedicated Walk-Forward Backtester */}
+          {/* Card 2: Live ATAS, Order Flow, DOM L2 & Market Telemetry */}
+          <LiveAtasMarketCard
+            xauInstrument={xauInstrument}
+            xauOrderFlow={xauOrderFlow}
+            institutional={institutional ?? null}
+            macro={macro ?? null}
+            mtfCandles={mtfCandles}
+          />
+
+          {/* Card 3: Dedicated Walk-Forward Backtester */}
           <section
             ref={backtestCardRef}
             className="rounded-xl border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#121721] p-4 space-y-3"
           >
             <div className="border-b border-slate-200 dark:border-[#1E2636] pb-2.5 space-y-2">
               <div>
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Walk-Forward Backtest (Vlastná Stratégia)
-                </h2>
+                <div className="flex items-center gap-1.5">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Walk-Forward Backtest (Vlastná Stratégia)
+                  </h2>
+                  <InfoTooltip text="Simuluje obchodovanie sviečku po sviečke bez pohľadu do budúcnosti vrátane spreadu, poplatkov a Auto Break-Even. Pri zapnutom ATAS používa na histórii Footprint/Delta OHLCV proxy." />
+                </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Testuje tvoju stratégiu na reálnych historických sviečkach XAU/USD vrátane spreadu, poplatkov a Auto BE, a porovná ju s ostatnými stratégiami.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]">
-                  {BACKTEST_TIMEFRAMES.map((tf) => (
-                    <button
-                      key={tf}
-                      type="button"
-                      onClick={() => setBtTimeframe(tf)}
-                      className={`px-2 py-1 text-[11px] font-mono rounded-md cursor-pointer ${
-                        btTimeframe === tf
-                          ? 'bg-white dark:bg-[#1C2434] text-slate-900 dark:text-white font-semibold'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {tf}
-                    </button>
-                  ))}
+                <div className="inline-flex items-center gap-1">
+                  <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]">
+                    {BACKTEST_TIMEFRAMES.map((tf) => (
+                      <button
+                        key={tf}
+                        type="button"
+                        onClick={() => setBtTimeframe(tf)}
+                        className={`px-2 py-1 text-[11px] font-mono rounded-md cursor-pointer ${
+                          btTimeframe === tf
+                            ? 'bg-white dark:bg-[#1C2434] text-slate-900 dark:text-white font-semibold'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {tf}
+                      </button>
+                    ))}
+                  </div>
+                  <InfoTooltip text="Časový rámec historických sviečok pre backtest (5m, 15m, 1H alebo 4H)." />
                 </div>
 
-                <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]">
-                  {BACKTEST_DEPTHS.map((d) => (
-                    <button
-                      key={d.value}
-                      type="button"
-                      onClick={() => setBtDepth(d.value)}
-                      className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded-md cursor-pointer ${
-                        btDepth === d.value
-                          ? 'bg-white dark:bg-[#1C2434] text-slate-900 dark:text-white font-semibold'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {d.label}
-                    </button>
-                  ))}
+                <div className="inline-flex items-center gap-1">
+                  <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-slate-200 dark:border-[#263042] bg-slate-50 dark:bg-[#0D1119]">
+                    {BACKTEST_DEPTHS.map((d) => (
+                      <button
+                        key={d.value}
+                        type="button"
+                        onClick={() => setBtDepth(d.value)}
+                        className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded-md cursor-pointer ${
+                          btDepth === d.value
+                            ? 'bg-white dark:bg-[#1C2434] text-slate-900 dark:text-white font-semibold'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                  <InfoTooltip text="Počet historických sviečok načítaných pre simuláciu (väčšia hĺbka testuje viac trhových režimov)." />
                 </div>
 
                 <button
@@ -1738,9 +2278,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                 {/* Custom Strategy Highlight KPIs */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                   <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2.5">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Net P&amp;L
-                    </div>
+                    <LabelWithTip
+                      label="Net P&L"
+                      tip="Čistý zisk/strata stratégie po odpočítaní poplatkov a spreadu v USD."
+                      className="text-[11px] text-slate-500 dark:text-slate-400"
+                    />
                     <div
                       className={`mt-0.5 text-sm font-mono font-bold tabular-nums ${
                         customBacktestRow.netPnl >= 0
@@ -1753,9 +2295,11 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     </div>
                   </div>
                   <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2.5">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Profit Factor
-                    </div>
+                    <LabelWithTip
+                      label="Profit Factor"
+                      tip="Hrubý zisk vydelený hrubou stratou. Hodnota nad 1.50 znamená solídnu hranu, nad 2.00 veľmi silnú stratégiu."
+                      className="text-[11px] text-slate-500 dark:text-slate-400"
+                    />
                     <div className="mt-0.5 text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white">
                       {customBacktestRow.trades > 0
                         ? customBacktestRow.profitFactor.toFixed(2)
@@ -1763,17 +2307,22 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                     </div>
                   </div>
                   <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2.5">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Obchody / Win%
-                    </div>
+                    <LabelWithTip
+                      label="Obchody / Win%"
+                      tip="Celkový počet vykonaných obchodov a percento ziskových obchodov."
+                      className="text-[11px] text-slate-500 dark:text-slate-400"
+                    />
                     <div className="mt-0.5 text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white">
                       {customBacktestRow.trades} ({customBacktestRow.winRate}%)
                     </div>
                   </div>
                   <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2.5">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Max Drawdown
-                    </div>
+                    <LabelWithTip
+                      label="Max Drawdown"
+                      tip="Najväčší prepad kapitálu od vrcholu k dnu počas celého testu."
+                      align="right"
+                      className="text-[11px] text-slate-500 dark:text-slate-400"
+                    />
                     <div className="mt-0.5 text-sm font-mono font-bold tabular-nums text-rose-600 dark:text-rose-400">
                       -{formatCurrency(customBacktestRow.maxDrawdown)}
                     </div>
@@ -1901,3 +2450,274 @@ const CustomEquityCurve: React.FC<{curve: number[]}> = ({curve}) => {
     </div>
   );
 };
+
+const LiveAtasMarketCard: React.FC<{
+  xauInstrument: Instrument | null;
+  xauOrderFlow: ReturnType<typeof analyzeOrderFlow>;
+  institutional: InstitutionalGoldContext | null;
+  macro: MacroGoldContext | null;
+  mtfCandles?: Partial<Record<Timeframe, Candle[]>>;
+}> = ({xauInstrument, xauOrderFlow, institutional, macro, mtfCandles}) => {
+  const mtfSummary = useMemo(() => {
+    const summarizeTf = (tf: Timeframe) => {
+      const bars = mtfCandles?.[tf];
+      if (!bars || bars.length < 22) return null;
+      const last = bars[bars.length - 1];
+      const prev = bars[bars.length - 10] ?? bars[0];
+      const dir =
+        last.close > prev.close * 1.0005
+          ? 'BULL'
+          : last.close < prev.close * 0.9995
+          ? 'BEAR'
+          : 'FLAT';
+      return {tf, dir};
+    };
+    return {
+      tf15: summarizeTf('15m'),
+      tf1h: summarizeTf('1H'),
+    };
+  }, [mtfCandles]);
+
+  const stackLabel =
+    xauOrderFlow?.stackedImbalance === 'BULLISH_STACK'
+      ? 'BULL STACK'
+      : xauOrderFlow?.stackedImbalance === 'BEARISH_STACK'
+      ? 'BEAR STACK'
+      : 'NONE';
+  const absorptionLabel =
+    xauOrderFlow?.absorptionSignal === 'BULLISH_ABSORPTION'
+      ? 'BULL ABSORB'
+      : xauOrderFlow?.absorptionSignal === 'BEARISH_ABSORPTION'
+      ? 'BEAR ABSORB'
+      : 'NONE';
+
+  return (
+    <section className="rounded-xl border border-slate-200 dark:border-[#1E2636] bg-white dark:bg-[#121721] p-4 space-y-3">
+      <div className="flex items-center justify-between border-b border-slate-200 dark:border-[#1E2636] pb-2.5">
+        <div className="flex items-center gap-2">
+          <Activity className="w-4 h-4 text-cyan-500 shrink-0" />
+          <div>
+            <div className="flex items-center gap-1.5">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Živé ATAS, Order Flow &amp; DOM Dáta (XAU/USD)
+              </h2>
+              <InfoTooltip text="Reálne živé dáta pre presné navrhnutie a doladenie stratégie: ATAS Footprint nerovnováhy, Volume Profile úrovne (VAL/POC/VAH), Level 2 DOM steny, PAXG/Perp tok a makro indikátory." />
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {xauInstrument
+                ? `Live telemetry · Spot ${formatPrice(xauInstrument.price, 2)}`
+                : 'Čakám na živý feed XAU/USD...'}
+            </p>
+          </div>
+        </div>
+        {xauOrderFlow && (
+          <span
+            className={`font-mono text-xs font-bold ${
+              xauOrderFlow.verdict.includes('BUY')
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : xauOrderFlow.verdict.includes('SELL')
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            {xauOrderFlow.verdict} ({xauOrderFlow.verdictScore})
+          </span>
+        )}
+      </div>
+
+      {/* Row 1: ATAS Footprint & Delta */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="ATAS Tlak B / S"
+            tip="Pomer agresívnych nákupov vs predajov z pásky, sviečkovej delty a PAXG toku. Nad 58% = prevaha kupcov."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+            {xauOrderFlow
+              ? `${xauOrderFlow.buyPressurePct}% / ${xauOrderFlow.sellPressurePct}%`
+              : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="Stacked Imb."
+            tip="3 alebo viac cenových úrovní nad sebou s ≥2.5× nákupnou alebo predajnou nerovnováhou na footprint klastroch."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div
+            className={`font-mono font-semibold mt-0.5 ${
+              stackLabel.includes('BULL')
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : stackLabel.includes('BEAR')
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {xauOrderFlow ? stackLabel : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="Absorpcia"
+            tip="Vysoký objem pri malom posune ceny na okraji sviečky — pasívne limitné príkazy pohlcujú agresorov."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div
+            className={`font-mono font-semibold mt-0.5 ${
+              absorptionLabel.includes('BULL')
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : absorptionLabel.includes('BEAR')
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {xauOrderFlow ? absorptionLabel : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="CVD Div."
+            tip="Kumulatívna objemová delta vs cena: Bullish znamená vyššie CVD dno pri nižšom cenovom dne (skrytá akumulácia)."
+            align="right"
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div
+            className={`font-mono font-semibold mt-0.5 ${
+              xauOrderFlow?.cvdDivergence === 'BULLISH'
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : xauOrderFlow?.cvdDivergence === 'BEARISH'
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {xauOrderFlow ? xauOrderFlow.cvdDivergence : '--'}
+          </div>
+        </div>
+      </div>
+
+      {/* Row 2: Live Volume Profile VAL / POC / VAH */}
+      <div className="grid grid-cols-3 gap-2 text-xs">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="VAL (70% Low)"
+            tip="Value Area Low: spodná hranica 70% objemovej hodnoty, častý inštitucionálny support pre odraz do Longu."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5">
+            {xauOrderFlow ? formatPrice(xauOrderFlow.valPrice, 2) : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="POC (Max Vol)"
+            tip="Point of Control: cenová hladina s najvyšším objemom — funguje ako magnet a kľúčový retest pivot."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-blue-600 dark:text-blue-400 mt-0.5">
+            {xauOrderFlow ? formatPrice(xauOrderFlow.pocPrice, 2) : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="VAH (70% High)"
+            tip="Value Area High: horná hranica 70% objemovej hodnoty, častý odpor kde stoja limitné Ask príkazy."
+            align="right"
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-rose-600 dark:text-rose-400 mt-0.5">
+            {xauOrderFlow ? formatPrice(xauOrderFlow.vahPrice, 2) : '--'}
+          </div>
+        </div>
+      </div>
+
+      {/* Row 3: DOM Level 2, Institutional & Macro */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="DOM L2 Top5 Bid"
+            tip="Percentuálna prevaha nákupnej likvidity v prvých 5 hladinách reálnej L2 knihy objednávok."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+            {institutional?.l2Top5BidPct !== undefined
+              ? `${institutional.l2Top5BidPct.toFixed(0)}% Bid`
+              : xauOrderFlow
+              ? `${xauOrderFlow.bookImbalancePct}% Book`
+              : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="DOM Steny (Vel.)"
+            tip="Dynamika likviditných stien: STACKING_BIDS podporuje rast, STACKING_ASKS naznačuje odpor nad cenou."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 mt-0.5 truncate">
+            {institutional?.l2WallVelocity || '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="PAXG / Futures OI"
+            tip="Reálne vykonané toky tokenizovaného zlata PAXG a režim Open Interest futures kontraktov."
+            align="right"
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5 truncate">
+            {institutional
+              ? `${institutional.paxgBuyPct.toFixed(0)}% · ${institutional.futuresRegime || 'NEUTRAL'}`
+              : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="DXY / US10Y"
+            tip="Americký dolár a 10-ročné výnosy dlhopisov — silný DXY a rastúce US10Y zvyčajne tlačia zlato dole."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+            {macro
+              ? `${macro.dxyPrice.toFixed(2)} / ${macro.us10yYield.toFixed(2)}%`
+              : '--'}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="GC Basis / SMT"
+            tip="Prémia COMEX Gold Futures oproti spotu a SMT divergencia so striebrom."
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5 truncate">
+            {macro ? `$${macro.gcBasis.toFixed(2)}` : '--'}
+            {institutional?.smtDivergence && institutional.smtDivergence !== 'NONE'
+              ? ` · ${institutional.smtDivergence.replace('_SMT', '')}`
+              : ''}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E2636] bg-slate-50 dark:bg-[#0D1119] p-2">
+          <LabelWithTip
+            label="MTF 15m / 1H"
+            tip="Aktuálne smerové nastavenie na vyšších timeframe (15-minútový a hodinový graf)."
+            align="right"
+            className="text-[10px] text-slate-500 dark:text-slate-400"
+          />
+          <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+            {mtfSummary.tf15?.dir || '--'} / {mtfSummary.tf1h?.dir || '--'}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+};
+

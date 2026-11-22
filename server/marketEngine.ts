@@ -1396,11 +1396,32 @@ export class LiveMarketEngine {
         const lastBarRange = Math.max(0.05, lastBar.high - lastBar.low);
         const lastClosePos = (lastBar.close - lastBar.low) / lastBarRange;
 
+        const inst = this.getInstitutionalGold();
+        const serverCustomFlow = {
+          buyPressurePct: buyPct,
+          sellPressurePct: 100 - buyPct,
+          stackedImbalance: vp.stackedImbalance,
+          absorptionSignal: atas.absorption,
+          cvdDivergence: atas.cvdDivergence,
+          pocPrice: vp.poc,
+          vahPrice: vp.vah,
+          valPrice: vp.val,
+          l2Top5BidPct: inst?.l2Top5BidPct,
+          l2FullBidPct: inst?.l2FullBidPct,
+          l2MicroTiltDollars: inst?.l2MicroTiltDollars,
+          l2WallVelocity: inst?.l2WallVelocity,
+          paxgBuyPct: inst?.paxgBuyPct,
+        };
+
         const apexRes: KestrelApexResult | null =
           activeCfg.strategy === 'KESTREL_APEX' ? evaluateKestrelApex(bars) : null;
         const customRes: CustomStrategyEvalResult | null =
           activeCfg.strategy === 'CUSTOM_AI'
-            ? evaluateCustomStrategy(bars, activeCfg.customStrategy ?? DEFAULT_CUSTOM_STRATEGY)
+            ? evaluateCustomStrategy(
+                bars,
+                activeCfg.customStrategy ?? DEFAULT_CUSTOM_STRATEGY,
+                serverCustomFlow,
+              )
             : null;
 
         const evalSub = (strat: Exclude<XauBotStrategy, 'SMART_ENSEMBLE'>): {action: 'BUY' | 'SELL' | 'HOLD'; conf: number} => {
@@ -1411,7 +1432,11 @@ export class LiveMarketEngine {
           if (strat === 'CUSTOM_AI') {
             const res =
               customRes ??
-              evaluateCustomStrategy(bars, activeCfg.customStrategy ?? DEFAULT_CUSTOM_STRATEGY);
+              evaluateCustomStrategy(
+                bars,
+                activeCfg.customStrategy ?? DEFAULT_CUSTOM_STRATEGY,
+                serverCustomFlow,
+              );
             return {action: res.action, conf: res.confidence};
           }
           if (strat === 'ORB_VWAP') {

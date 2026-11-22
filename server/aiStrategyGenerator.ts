@@ -74,6 +74,11 @@ const STRATEGY_RESPONSE_SCHEMA = {
         usePocRetest: {type: Type.BOOLEAN},
         pocLookback: {type: Type.INTEGER},
         requireCandleReclaim: {type: Type.BOOLEAN},
+        useAtasFlow: {type: Type.BOOLEAN},
+        atasMode: {type: Type.STRING, enum: ['CONFLUENCE', 'STRICT', 'TRIGGER']},
+        atasMinPressurePct: {type: Type.INTEGER},
+        useDomWalls: {type: Type.BOOLEAN},
+        useLivePocVaLevels: {type: Type.BOOLEAN},
         slMode: {type: Type.STRING, enum: ['ATR', 'FIXED']},
         slAtrMult: {type: Type.NUMBER},
         slMinDollars: {type: Type.NUMBER},
@@ -116,6 +121,11 @@ const STRATEGY_RESPONSE_SCHEMA = {
         'usePocRetest',
         'pocLookback',
         'requireCandleReclaim',
+        'useAtasFlow',
+        'atasMode',
+        'atasMinPressurePct',
+        'useDomWalls',
+        'useLivePocVaLevels',
         'slMode',
         'slAtrMult',
         'slMinDollars',
@@ -153,6 +163,12 @@ Gold (XAU/USD) technical mechanics & parameter bounds:
   * useBollingerReversion: Touch/pierce Bollinger Bands (bbPeriod 14-30, bbStdDev 1.8-2.6) + snap-back close.
   * useDonchianBreakout: Breakout above/below N-bar high/low (breakoutLookback 10-30).
   * requireCandleReclaim: Require confirmation candle close in entry direction.
+- Live ATAS Footprint, Order Flow & DOM Level 2 Filters:
+  * useAtasFlow: Enables ATAS Footprint analysis (Stacked Imbalance, Bid/Ask Absorption, CVD Divergence, live Buy/Sell Tape Pressure).
+  * atasMode: 'CONFLUENCE' (boost/veto alongside triggers), 'STRICT' (require aligned ATAS flow), or 'TRIGGER' (ATAS Stacked Imbalance / Absorption / CVD Divergence fires entries directly).
+  * atasMinPressurePct: 50-75 (default 56) minimum dominant buyer/seller pressure %.
+  * useDomWalls: Enables DOM Level 2 orderbook wall & spoof velocity filter (blocks entries into STACKING_ASKS/BIDS or PULLING_BIDS/ASKS).
+  * useLivePocVaLevels: When usePocRetest is enabled, also uses live session ATAS POC / VAH / VAL levels.
 - Risk Bracket:
   * slMode: 'ATR' (recommended across 5m/15m/1H/4H, slAtrMult 1.1-2.2, slMinDollars 4-10, slMaxDollars 16-32) or 'FIXED' (fixedSlDollars 5-25).
   * rrRatio: Reward-to-Risk ratio (1.4 to 3.0; 1.8-2.3 is realistic for gold).
